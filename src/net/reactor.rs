@@ -1,11 +1,11 @@
 #![cfg(unix)]
 
-use super::conn::Conn;
-use super::epoll::{zeroed_events, Epoll, ERR, HUP, IN, RDHUP};
+use super::conn::{Conn, ConnState};
+use super::epoll::{zeroed_events, Epoll, ERR, HUP, IN, OUT, RDHUP};
 use super::listener::bind_nonblocking;
 
 use std::collections::HashMap;
-use std::io::{ErrorKind, Read, Result};
+use std::io::{ErrorKind, Read, Result, Write};
 use std::net::TcpListener;
 use std::os::fd::{AsRawFd, RawFd};
 
@@ -18,7 +18,7 @@ pub fn run() -> Result<()> {
 
     // 2) epoll
     let ep = Epoll::new()?;
-    ep.add(listener.as_raw_fd(), IN)?; // tell me when accept() won’t block
+    ep.add(listener.as_raw_fd(), IN)?;
 
     // 3) fd -> Conn
     let mut conns: HashMap<RawFd, Conn> = HashMap::new();
@@ -41,23 +41,58 @@ pub fn run() -> Result<()> {
                 continue;
             }
 
+            // drop if any error
             if (evbits & (ERR | HUP | RDHUP)) != 0 {
                 println!("fd={} peer hangup/error (events=0x{:x})", fd, evbits);
                 drop_conn(&ep, &mut conns, fd);
                 continue;
             }
 
+            // readable?
             if (evbits & IN) != 0 {
+                // Read, and know if we just created data to send
                 let outcome = if let Some(conn) = conns.get_mut(&fd) {
                     read_all(conn)
                 } else {
-                    // unknown fd (defensive)
                     let _ = ep.delete(fd);
                     ReadOutcome::Continue
                 };
 
-                if let ReadOutcome::Close = outcome {
-                    drop_conn(&ep, &mut conns, fd);
+                match outcome {
+                    ReadOutcome::Close => {
+                        drop_conn(&ep, &mut conns, fd);
+                    }
+                    ReadOutcome::WantWrite => {
+                        // transition to Writing
+                        if let Some(conn) = conns.get_mut(&fd) {
+                            conn.state = ConnState::Writing;
+                        }
+                        let _ = ep.modify(fd, IN | OUT | RDHUP);
+                    }
+                    ReadOutcome::Continue => { /* stay as-is */ }
+                }
+            }
+
+            // writable?
+            if (evbits & OUT) != 0 {
+                let outcome = if let Some(conn) = conns.get_mut(&fd) {
+                    write_all(conn)
+                } else {
+                    let _ = ep.delete(fd);
+                    WriteOutcome::Close
+                };
+
+                match outcome {
+                    WriteOutcome::KeepWriting => { /* stay subscribed to OUT */ }
+                    WriteOutcome::Done => {
+                        if let Some(conn) = conns.get_mut(&fd) {
+                            conn.state = ConnState::Reading;
+                        }
+                        let _ = ep.modify(fd, IN | RDHUP);
+                    }
+                    WriteOutcome::Close => {
+                        drop_conn(&ep, &mut conns, fd);
+                    }
                 }
             }
         }
@@ -86,11 +121,14 @@ fn accept_all(listener: &TcpListener, ep: &Epoll, conns: &mut HashMap<RawFd, Con
 
 enum ReadOutcome {
     Continue,
+    WantWrite,
     Close,
 }
 
 fn read_all(conn: &mut Conn) -> ReadOutcome {
     let mut tmp = [0u8; 4096];
+    let mut produced_write = false;
+
     loop {
         match conn.stream.read(&mut tmp) {
             Ok(0) => {
@@ -106,16 +144,30 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
                     return ReadOutcome::Close;
                 }
 
+                let was_empty = conn.out_buf.is_empty();
+
                 conn.in_buf.extend_from_slice(&tmp[..nread]);
+
+                conn.out_buf.extend_from_slice(&tmp[..nread]);
+
                 conn.touch();
                 println!(
-                    "fd={} read {nread} bytes (total {})",
+                    "fd={} read {nread} bytes (in_total {} out_queued {})",
                     conn.stream.as_raw_fd(),
-                    conn.in_buf.len()
+                    conn.in_buf.len(),
+                    conn.out_buf.len()
                 );
+
+                if was_empty && !conn.out_buf.is_empty() {
+                    produced_write = true;
+                }
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                return ReadOutcome::Continue;
+                return if produced_write {
+                    ReadOutcome::WantWrite
+                } else {
+                    ReadOutcome::Continue
+                };
             }
             Err(e) => {
                 eprintln!("read error fd={}: {e}", conn.stream.as_raw_fd());
@@ -123,6 +175,46 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
             }
         }
     }
+}
+
+enum WriteOutcome {
+    KeepWriting,
+    Done,
+    Close,
+}
+
+/// Write as much of out_buf as the kernel will accept.
+fn write_all(conn: &mut Conn) -> WriteOutcome {
+    while !conn.out_buf.is_empty() {
+        match conn.stream.write(&conn.out_buf) {
+            Ok(0) => {
+                return WriteOutcome::KeepWriting;
+            }
+            Ok(nwrote) => {
+                conn.out_buf.drain(..nwrote);
+                conn.touch();
+                println!(
+                    "fd={} wrote {} bytes (out_remaining {})",
+                    conn.stream.as_raw_fd(),
+                    nwrote,
+                    conn.out_buf.len()
+                );
+                // keep looping if kernel buffer fills, next write will WouldBlock
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                return WriteOutcome::KeepWriting;
+            }
+            Err(e) => {
+                eprintln!("write error fd={}: {e}", conn.stream.as_raw_fd());
+                return WriteOutcome::Close;
+            }
+        }
+    }
+
+    if conn.want_close {
+        return WriteOutcome::Close;
+    }
+    WriteOutcome::Done
 }
 
 fn drop_conn(ep: &Epoll, conns: &mut HashMap<RawFd, Conn>, fd: RawFd) {

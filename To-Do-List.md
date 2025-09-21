@@ -15,7 +15,7 @@
 - [✅] **Accept clients via epoll**
 - [✅] **Per-connection state (hashmap)**
 - [✅] **Read loop**
-- [ ] **Write path**
+- [✅] **Write path**
 
 ---
 
