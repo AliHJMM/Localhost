@@ -64,6 +64,7 @@ pub fn run() -> Result<()> {
 
 fn accept_all(listener: &TcpListener, ep: &Epoll, conns: &mut HashMap<RawFd, Conn>) -> Result<()> {
     loop {
+        //  accept connections, if nothing pending, we back off
         match listener.accept() {
             Ok((stream, addr)) => {
                 stream.set_nonblocking(true)?;
@@ -96,6 +97,7 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
             }
             Ok(nread) => {
                 conn.in_buf.extend_from_slice(&tmp[..nread]);
+                conn.touch(); // update last_activity
                 println!(
                     "fd={} read {nread} bytes (total {})",
                     conn.stream.as_raw_fd(),
@@ -103,6 +105,7 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
                 );
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                // no more for now
                 return ReadOutcome::Continue;
             }
             Err(e) => {
@@ -116,7 +119,7 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
 fn drop_conn(ep: &Epoll, conns: &mut HashMap<RawFd, Conn>, fd: RawFd) {
     let _ = ep.delete(fd);
     if let Some(c) = conns.remove(&fd) {
-        println!("fd={} closed by peer", fd); // ← add this log
+        println!("fd={} closed by peer", fd);
         let _ = c.stream.shutdown(std::net::Shutdown::Both);
     }
 }

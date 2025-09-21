@@ -6,13 +6,13 @@
 
 - [✅] **Create the repo skeleton**
 - [✅] **Open a TCP listener (non-blocking)**
-- [ ] **Add a single epoll event loop**
+- [✅] **Add a single epoll event loop**
 
 ---
 
 ## Phase B — Accept & Echo
 
-- [ ] **Accept clients via epoll**
+- [✅] **Accept clients via epoll**
 - [ ] **Per-connection state (hashmap)**
 - [ ] **Read loop**
 - [ ] **Write path**
