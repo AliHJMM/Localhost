@@ -9,6 +9,8 @@ use std::io::{ErrorKind, Read, Result};
 use std::net::TcpListener;
 use std::os::fd::{AsRawFd, RawFd};
 
+const MAX_INBUF: usize = 64 * 1024;
+
 pub fn run() -> Result<()> {
     // 1) listener
     let listener = bind_nonblocking(("127.0.0.1", 8080))?;
@@ -64,7 +66,6 @@ pub fn run() -> Result<()> {
 
 fn accept_all(listener: &TcpListener, ep: &Epoll, conns: &mut HashMap<RawFd, Conn>) -> Result<()> {
     loop {
-        //  accept connections, if nothing pending, we back off
         match listener.accept() {
             Ok((stream, addr)) => {
                 stream.set_nonblocking(true)?;
@@ -96,8 +97,17 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
                 return ReadOutcome::Close;
             }
             Ok(nread) => {
+                if conn.in_buf.len() + nread > MAX_INBUF {
+                    eprintln!(
+                        "fd={} exceeded MAX_INBUF ({} bytes) — closing",
+                        conn.stream.as_raw_fd(),
+                        MAX_INBUF
+                    );
+                    return ReadOutcome::Close;
+                }
+
                 conn.in_buf.extend_from_slice(&tmp[..nread]);
-                conn.touch(); // update last_activity
+                conn.touch();
                 println!(
                     "fd={} read {nread} bytes (total {})",
                     conn.stream.as_raw_fd(),
@@ -105,7 +115,6 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
                 );
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                // no more for now
                 return ReadOutcome::Continue;
             }
             Err(e) => {
