@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use super::conn::Conn;
-use super::epoll::{zeroed_events, Epoll, ERR, HUP, IN};
+use super::epoll::{zeroed_events, Epoll, ERR, HUP, IN, RDHUP};
 use super::listener::bind_nonblocking;
 
 use std::collections::HashMap;
@@ -39,7 +39,8 @@ pub fn run() -> Result<()> {
                 continue;
             }
 
-            if (evbits & (ERR | HUP)) != 0 {
+            if (evbits & (ERR | HUP | RDHUP)) != 0 {
+                println!("fd={} peer hangup/error (events=0x{:x})", fd, evbits);
                 drop_conn(&ep, &mut conns, fd);
                 continue;
             }
@@ -67,7 +68,7 @@ fn accept_all(listener: &TcpListener, ep: &Epoll, conns: &mut HashMap<RawFd, Con
             Ok((stream, addr)) => {
                 stream.set_nonblocking(true)?;
                 let cfd = stream.as_raw_fd();
-                ep.add(cfd, IN)?;
+                ep.add(cfd, IN | RDHUP)?;
                 conns.insert(cfd, Conn::new(stream));
                 println!("accepted fd={cfd} from {addr}");
             }
@@ -115,6 +116,7 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
 fn drop_conn(ep: &Epoll, conns: &mut HashMap<RawFd, Conn>, fd: RawFd) {
     let _ = ep.delete(fd);
     if let Some(c) = conns.remove(&fd) {
+        println!("fd={} closed by peer", fd); // ← add this log
         let _ = c.stream.shutdown(std::net::Shutdown::Both);
     }
 }
