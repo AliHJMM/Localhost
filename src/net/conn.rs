@@ -9,14 +9,16 @@ pub enum ConnState {
 }
 
 pub struct Conn {
-    pub stream: TcpStream,
-    pub in_buf: Vec<u8>,
-    pub out_buf: Vec<u8>,
-    pub state: ConnState,
-    pub last_activity: Instant,
-    pub want_close: bool,
+    pub stream: TcpStream,      // OS Socket refering to fd
+    pub in_buf: Vec<u8>,        // Reading Buffer
+    pub out_buf: Vec<u8>,       // Writing Buffer
+    pub state: ConnState,       // Reading or Writing
+    pub last_activity: Instant, // Last Read or Write
+    pub want_close: bool,       // Flag to close after writing
 }
 
+// Client State Machine that reads incoming data and writes data queued.
+// We Should know when to EPOLLIN or EPOLLOUT.
 impl Conn {
     pub fn new(stream: TcpStream) -> Self {
         Self {

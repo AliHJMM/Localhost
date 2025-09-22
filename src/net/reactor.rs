@@ -11,6 +11,8 @@ use std::os::fd::{AsRawFd, RawFd};
 
 const MAX_INBUF: usize = 64 * 1024;
 
+// Runs the Single-threaded Non-blocking Loop
+// Accepts connections > reads data > writes data > Cleans hangup or errors
 pub fn run() -> Result<()> {
     // 1) listener
     let listener = bind_nonblocking(("127.0.0.1", 8080))?;
@@ -101,6 +103,7 @@ pub fn run() -> Result<()> {
 
 fn accept_all(listener: &TcpListener, ep: &Epoll, conns: &mut HashMap<RawFd, Conn>) -> Result<()> {
     loop {
+        // Accept incoming connections, set nonblocking, add to epoll, insert to conns
         match listener.accept() {
             Ok((stream, addr)) => {
                 stream.set_nonblocking(true)?;
@@ -109,7 +112,9 @@ fn accept_all(listener: &TcpListener, ep: &Epoll, conns: &mut HashMap<RawFd, Con
                 conns.insert(cfd, Conn::new(stream));
                 println!("accepted fd={cfd} from {addr}");
             }
+            //  Nothing to accept
             Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            // Other errors
             Err(e) => {
                 eprintln!("accept error: {e}");
                 break;
@@ -126,15 +131,21 @@ enum ReadOutcome {
 }
 
 fn read_all(conn: &mut Conn) -> ReadOutcome {
+    // Temp Array with Zeroed Data, Here Kernel writes data read from socket
+    // We then copy it to in_buf and output to out_buf
     let mut tmp = [0u8; 4096];
     let mut produced_write = false;
 
     loop {
         match conn.stream.read(&mut tmp) {
+            // Loop until read() return WoudBlock
+            // Peer closed connection
             Ok(0) => {
                 return ReadOutcome::Close;
             }
+            // nread = Number of bytes kernel wrote to tmp
             Ok(nread) => {
+                // Close if it exceeds MAX_INBUF
                 if conn.in_buf.len() + nread > MAX_INBUF {
                     eprintln!(
                         "fd={} exceeded MAX_INBUF ({} bytes) — closing",
@@ -144,24 +155,28 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
                     return ReadOutcome::Close;
                 }
 
+                // Check if empty so we subscribe to EPOLLOUT
                 let was_empty = conn.out_buf.is_empty();
 
+                // Copy data from tmp to in_buf and out_buf
                 conn.in_buf.extend_from_slice(&tmp[..nread]);
-
                 conn.out_buf.extend_from_slice(&tmp[..nread]);
 
+                // Update last_activity time
                 conn.touch();
+                //  Logging
                 println!(
                     "fd={} read {nread} bytes (in_total {} out_queued {})",
                     conn.stream.as_raw_fd(),
                     conn.in_buf.len(),
                     conn.out_buf.len()
                 );
-
+                //  Stopped Producing data to write
                 if was_empty && !conn.out_buf.is_empty() {
                     produced_write = true;
                 }
             }
+            // WouldBlock
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 return if produced_write {
                     ReadOutcome::WantWrite
@@ -169,6 +184,7 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
                     ReadOutcome::Continue
                 };
             }
+            // Other errors
             Err(e) => {
                 eprintln!("read error fd={}: {e}", conn.stream.as_raw_fd());
                 return ReadOutcome::Close;

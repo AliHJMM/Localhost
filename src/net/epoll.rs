@@ -1,3 +1,13 @@
+//  epoll: we tell OS to watch the sockets and tell us if something changed (we set it to read or write later)
+//  Single Thread, we make kernel terminal watch the sockets, it returns a list of 5 sockets that are changed
+
+//  Without epoll lets say we have 100 client, we loop through them all and try to read from them
+//  lets say only 5 has data, by this we wasted time looping through 95 clients
+//  so epoll helps us to avoid this by notifying us only when something changes
+
+// fd is an integer that represents resources saved in kernel
+// we use fd rather than knowing everything about the resource
+
 #![cfg(unix)]
 
 use libc::{
@@ -11,24 +21,16 @@ use std::os::fd::RawFd;
 pub const IN: u32 = libc::EPOLLIN as u32;
 pub const OUT: u32 = libc::EPOLLOUT as u32;
 pub const ERR: u32 = libc::EPOLLERR as u32;
-pub const HUP: u32 = libc::EPOLLHUP as u32;
-pub const RDHUP: u32 = libc::EPOLLRDHUP as u32;
+pub const HUP: u32 = libc::EPOLLHUP as u32; // Hangup
+pub const RDHUP: u32 = libc::EPOLLRDHUP as u32; // Client closed
 
+// Hold Returned fd from epoll_create1
 pub struct Epoll {
     fd: RawFd,
 }
 
-//  epoll: we tell OS to watch the sockets and tell us if something changed (we set it to read or write later)
-//  Single Thread, we make kernel terminal watch the sockets, it returns a list of 5 sockets that are changed
-
-//  Without epoll lets say we have 100 client, we loop through them all and try to read from them
-//  lets say only 5 has data, by this we wasted time looping through 95 clients
-//  so epoll helps us to avoid this by notifying us only when something changes
-
-// fd is an integer that represents resources saved in kernel
-// we use fd rather than knowing everything about the resource
-
 impl Epoll {
+    // Creates the epoll instance
     pub fn new() -> Result<Self> {
         let fd = unsafe { epoll_create1(EPOLL_CLOEXEC) };
         if fd < 0 {
@@ -37,11 +39,17 @@ impl Epoll {
         Ok(Self { fd })
     }
 
+    // Add fd to epoll instance
+    // Mask = Event (IN, OUT, ERR, HUP, ...)
     pub fn add(&self, fd: RawFd, mask: u32) -> Result<()> {
         let mut ev = epoll_event {
             events: mask,
             u64: fd as u64,
         };
+
+        // EPOLL_CTL_ADD = add fd to epoll instance
+        // &mut ev as *mut _ = pointer to event
+        // Safe = No Pointers, Buffer Overflow, Data Races so we use unsafe
         let rc = unsafe { epoll_ctl(self.fd, EPOLL_CTL_ADD, fd, &mut ev as *mut _) };
         if rc < 0 {
             return Err(std::io::Error::last_os_error());
@@ -49,6 +57,7 @@ impl Epoll {
         Ok(())
     }
 
+    /// EPOLL_CTL_MOD = Modify fd in epoll instance
     pub fn modify(&self, fd: RawFd, mask: u32) -> Result<()> {
         let mut ev = epoll_event {
             events: mask,
@@ -61,6 +70,7 @@ impl Epoll {
         Ok(())
     }
 
+    /// EPOLL_CTL_DEL = Delete fd from epoll instance
     pub fn delete(&self, fd: RawFd) -> Result<()> {
         let rc = unsafe { epoll_ctl(self.fd, EPOLL_CTL_DEL, fd, std::ptr::null_mut()) };
         if rc < 0 {
@@ -69,6 +79,9 @@ impl Epoll {
         Ok(())
     }
 
+    //  Kernel sleep until fd has event or timeout reached
+    // as_mut_ptr = pointer to event buffer
+    // out.len() = Max events to write
     pub fn wait(&self, out: &mut [libc::epoll_event], timeout_ms: i32) -> Result<usize> {
         let n = unsafe { epoll_wait(self.fd, out.as_mut_ptr(), out.len() as i32, timeout_ms) };
         if n < 0 {
@@ -83,6 +96,7 @@ impl Epoll {
 }
 
 impl Drop for Epoll {
+    // Auto Close fd when out of scope
     fn drop(&mut self) {
         unsafe {
             close(self.fd);
@@ -90,6 +104,8 @@ impl Drop for Epoll {
     }
 }
 
+// Builds a vector of size n with epoll_event structs zeroed
+// We use it to pass buffer into epoll_wait so it can write which fds are ready
 pub fn zeroed_events(n: usize) -> Vec<libc::epoll_event> {
     let mut v = Vec::with_capacity(n);
     for _ in 0..n {
