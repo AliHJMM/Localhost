@@ -23,7 +23,7 @@
 
 - [✅] **Detect end of headers (`\r\n\r\n`)**
 - [✅] **Parse request line + headers**
-- [ ] **Respond with fixed 200 OK**
+- [✅] **Respond with fixed 200 OK**
 
 ---
 

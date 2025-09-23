@@ -217,9 +217,11 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
                 // Check if empty so we subscribe to EPOLLOUT
                 let was_empty = conn.out_buf.is_empty();
 
-                // Copy data from tmp to in_buf and out_buf
+                // Copy data from tmp to in_buf ~~and out_buf~~
                 conn.in_buf.extend_from_slice(&tmp[..nread]);
-                conn.out_buf.extend_from_slice(&tmp[..nread]);
+
+                // (echo disabled: we’re moving to real HTTP response)
+                // conn.out_buf.extend_from_slice(&tmp[..nread]);
 
                 // Update last_activity time
                 conn.touch();
@@ -240,39 +242,60 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
                             conn.stream.as_raw_fd(),
                             k
                         );
-                    }
-                }
 
-                // Parse request-line + headers
-                if conn.current_req.is_none() {
-                    if let Some(k) = conn.headers_end {
-                        let hdrs = &conn.in_buf[..k];
-                        match parse_request(hdrs) {
-                            Ok((method, target, version, headers)) => {
-                                conn.current_req = Some(super::conn::Request {
-                                    method,
-                                    target,
-                                    version,
-                                    headers,
-                                });
-                                if let Some(req) = &conn.current_req {
-                                    println!(
-                                        "fd={} parsed request: {} {} {} ({} headers)",
-                                        conn.stream.as_raw_fd(),
-                                        req.method,
-                                        req.target,
-                                        req.version,
-                                        req.headers.len()
+                        // Parse request-line + headers
+                        if conn.current_req.is_none() {
+                            let hdrs = &conn.in_buf[..k];
+                            match parse_request(hdrs) {
+                                Ok((method, target, version, headers)) => {
+                                    conn.current_req = Some(super::conn::Request {
+                                        method,
+                                        target,
+                                        version,
+                                        headers,
+                                    });
+                                    if let Some(req) = &conn.current_req {
+                                        println!(
+                                            "fd={} parsed request: {} {} {} ({} headers)",
+                                            conn.stream.as_raw_fd(),
+                                            req.method,
+                                            req.target,
+                                            req.version,
+                                            req.headers.len()
+                                        );
+                                    }
+
+                                    // ------- enqueue fixed 200 OK response -------
+                                    let body = b"Hello from epoll server!\n";
+                                    let header = format!(
+                                        "HTTP/1.1 200 OK\r\n\
+                                         Content-Type: text/plain; charset=utf-8\r\n\
+                                         Content-Length: {}\r\n\
+                                         Connection: keep-alive\r\n\
+                                         \r\n",
+                                        body.len()
                                     );
+                                    conn.out_buf.extend_from_slice(header.as_bytes());
+                                    conn.out_buf.extend_from_slice(body);
+
+                                    // we queued bytes → ensure we flip to EPOLLOUT
+                                    if was_empty && !conn.out_buf.is_empty() {
+                                        produced_write = true;
+                                    }
+
+                                    // consume this request (simple keep-alive: clear buffers/markers)
+                                    conn.in_buf.clear();
+                                    conn.headers_end = None;
+                                    conn.current_req = None;
                                 }
-                            }
-                            Err(msg) => {
-                                eprintln!(
-                                    "fd={} bad request: {} — closing",
-                                    conn.stream.as_raw_fd(),
-                                    msg
-                                );
-                                return ReadOutcome::Close; // For now, close on parse error; later send 400
+                                Err(msg) => {
+                                    eprintln!(
+                                        "fd={} bad request: {} — closing",
+                                        conn.stream.as_raw_fd(),
+                                        msg
+                                    );
+                                    return ReadOutcome::Close; // later: send 400 page
+                                }
                             }
                         }
                     }
