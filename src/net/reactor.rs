@@ -10,6 +10,7 @@ use std::net::TcpListener;
 use std::os::fd::{AsRawFd, RawFd};
 
 const MAX_INBUF: usize = 64 * 1024;
+type ParseResult<T> = std::result::Result<T, &'static str>;
 
 fn find_headers_end(buf: &[u8]) -> Option<usize> {
     // look for CRLFCRLF
@@ -22,6 +23,51 @@ fn find_headers_end(buf: &[u8]) -> Option<usize> {
         }
     }
     None
+}
+
+fn parse_request(
+    header_block: &[u8],
+) -> ParseResult<(String, String, String, Vec<(String, String)>)> {
+    let s = std::str::from_utf8(header_block).map_err(|_| "non-UTF8 in headers")?;
+    // Split on CRLF, last line should be empty before body (we only pass header block here)
+    let mut lines = s.split("\r\n");
+    let req_line = lines.next().ok_or("missing request line")?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().ok_or("missing method")?;
+    let target = parts.next().ok_or("missing target")?;
+    let version = parts.next().ok_or("missing version")?;
+    if parts.next().is_some() {
+        return Err("extra tokens in request line");
+    }
+    if version != "HTTP/1.1" {
+        return Err("unsupported HTTP version");
+    }
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let mut it = line.splitn(2, ':');
+        let name = it.next().ok_or("bad header line (no name)")?;
+        let val = it.next().ok_or("bad header line (no colon)")?;
+        let name_lc = name.trim().to_ascii_lowercase();
+        let value_trim = val.trim_start().to_string();
+        headers.push((name_lc, value_trim));
+    }
+
+    // Basic sanity for HTTP/1.1: Host is required
+    let has_host = headers.iter().any(|(k, _)| k == "host");
+    if !has_host {
+        return Err("missing Host header");
+    }
+
+    Ok((
+        method.to_string(),
+        target.to_string(),
+        version.to_string(),
+        headers,
+    ))
 }
 
 // Runs the Single-threaded Non-blocking Loop
@@ -194,6 +240,41 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
                             conn.stream.as_raw_fd(),
                             k
                         );
+                    }
+                }
+
+                // Parse request-line + headers
+                if conn.current_req.is_none() {
+                    if let Some(k) = conn.headers_end {
+                        let hdrs = &conn.in_buf[..k];
+                        match parse_request(hdrs) {
+                            Ok((method, target, version, headers)) => {
+                                conn.current_req = Some(super::conn::Request {
+                                    method,
+                                    target,
+                                    version,
+                                    headers,
+                                });
+                                if let Some(req) = &conn.current_req {
+                                    println!(
+                                        "fd={} parsed request: {} {} {} ({} headers)",
+                                        conn.stream.as_raw_fd(),
+                                        req.method,
+                                        req.target,
+                                        req.version,
+                                        req.headers.len()
+                                    );
+                                }
+                            }
+                            Err(msg) => {
+                                eprintln!(
+                                    "fd={} bad request: {} — closing",
+                                    conn.stream.as_raw_fd(),
+                                    msg
+                                );
+                                return ReadOutcome::Close; // For now, close on parse error; later send 400
+                            }
+                        }
                     }
                 }
 

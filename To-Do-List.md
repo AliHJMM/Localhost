@@ -22,7 +22,7 @@
 ## Phase C — Turn into HTTP
 
 - [✅] **Detect end of headers (`\r\n\r\n`)**
-- [ ] **Parse request line + headers**
+- [✅] **Parse request line + headers**
 - [ ] **Respond with fixed 200 OK**
 
 ---
