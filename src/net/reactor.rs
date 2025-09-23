@@ -11,6 +11,19 @@ use std::os::fd::{AsRawFd, RawFd};
 
 const MAX_INBUF: usize = 64 * 1024;
 
+fn find_headers_end(buf: &[u8]) -> Option<usize> {
+    // look for CRLFCRLF
+    if buf.len() < 4 {
+        return None;
+    }
+    for i in 0..=buf.len() - 4 {
+        if &buf[i..i + 4] == b"\r\n\r\n" {
+            return Some(i + 4);
+        }
+    }
+    None
+}
+
 // Runs the Single-threaded Non-blocking Loop
 // Accepts connections > reads data > writes data > Cleans hangup or errors
 pub fn run() -> Result<()> {
@@ -138,7 +151,7 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
 
     loop {
         match conn.stream.read(&mut tmp) {
-            // Loop until read() return WoudBlock
+            // Loop until read() return WouldBlock
             // Peer closed connection
             Ok(0) => {
                 return ReadOutcome::Close;
@@ -164,14 +177,27 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
 
                 // Update last_activity time
                 conn.touch();
-                //  Logging
+                // Logging
                 println!(
                     "fd={} read {nread} bytes (in_total {} out_queued {})",
                     conn.stream.as_raw_fd(),
                     conn.in_buf.len(),
                     conn.out_buf.len()
                 );
-                //  Stopped Producing data to write
+
+                // Detect end of headers (\r\n\r\n) if not already found
+                if conn.headers_end.is_none() {
+                    if let Some(k) = find_headers_end(&conn.in_buf) {
+                        conn.headers_end = Some(k);
+                        println!(
+                            "fd={} detected end-of-headers at byte offset {}",
+                            conn.stream.as_raw_fd(),
+                            k
+                        );
+                    }
+                }
+
+                // Stopped Producing data to write
                 if was_empty && !conn.out_buf.is_empty() {
                     produced_write = true;
                 }

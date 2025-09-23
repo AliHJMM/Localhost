@@ -9,12 +9,13 @@ pub enum ConnState {
 }
 
 pub struct Conn {
-    pub stream: TcpStream,      // OS Socket refering to fd
-    pub in_buf: Vec<u8>,        // Reading Buffer
-    pub out_buf: Vec<u8>,       // Writing Buffer
-    pub state: ConnState,       // Reading or Writing
-    pub last_activity: Instant, // Last Read or Write
-    pub want_close: bool,       // Flag to close after writing
+    pub stream: TcpStream,          // OS Socket refering to fd
+    pub in_buf: Vec<u8>,            // Reading Buffer
+    pub out_buf: Vec<u8>,           // Writing Buffer
+    pub state: ConnState,           // Reading or Writing
+    pub last_activity: Instant,     // Last Read or Write
+    pub want_close: bool,           // Flag to close after writing
+    pub headers_end: Option<usize>, // Position of the end of headers in in_buf
 }
 
 // Client State Machine that reads incoming data and writes data queued.
@@ -28,6 +29,7 @@ impl Conn {
             state: ConnState::Reading,
             last_activity: Instant::now(),
             want_close: false,
+            headers_end: None,
         }
     }
 
