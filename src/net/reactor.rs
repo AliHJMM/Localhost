@@ -11,6 +11,7 @@ use std::io::{ErrorKind, Read, Result, Write};
 use std::net::TcpListener;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use std::time::Instant;
 use std::time::SystemTime;
@@ -22,6 +23,19 @@ const MAX_INBUF: usize = 64 * 1024;
 const WWW_ROOT: &str = "www";
 const ERROR_DIR: &str = "www/errors";
 type ParseResult<T> = std::result::Result<T, &'static str>;
+
+// ---- metrics ----
+static REQ_TOTAL: AtomicU64 = AtomicU64::new(0);
+static BYTES_IN: AtomicU64 = AtomicU64::new(0);
+static BYTES_OUT: AtomicU64 = AtomicU64::new(0);
+static RESP_200: AtomicU64 = AtomicU64::new(0);
+static RESP_400: AtomicU64 = AtomicU64::new(0);
+static RESP_403: AtomicU64 = AtomicU64::new(0);
+static RESP_404: AtomicU64 = AtomicU64::new(0);
+static RESP_405: AtomicU64 = AtomicU64::new(0);
+static RESP_408: AtomicU64 = AtomicU64::new(0);
+static RESP_413: AtomicU64 = AtomicU64::new(0);
+static RESP_500: AtomicU64 = AtomicU64::new(0);
 
 fn find_headers_end(buf: &[u8]) -> Option<usize> {
     // look for CRLFCRLF
@@ -129,6 +143,45 @@ fn map_target_to_path(target: &str) -> Option<PathBuf> {
 }
 
 fn enqueue_response(conn: &mut Conn, status: &str, headers: &[(&str, String)], body: &[u8]) {
+    // --- metrics: request tally ---
+    REQ_TOTAL.fetch_add(1, Ordering::Relaxed);
+
+    // --- metrics: status tally ---
+    if let Some(code) = status
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+    {
+        match code {
+            200 => {
+                RESP_200.fetch_add(1, Ordering::Relaxed);
+            }
+            400 => {
+                RESP_400.fetch_add(1, Ordering::Relaxed);
+            }
+            403 => {
+                RESP_403.fetch_add(1, Ordering::Relaxed);
+            }
+            404 => {
+                RESP_404.fetch_add(1, Ordering::Relaxed);
+            }
+            405 => {
+                RESP_405.fetch_add(1, Ordering::Relaxed);
+            }
+            408 => {
+                RESP_408.fetch_add(1, Ordering::Relaxed);
+            }
+            413 => {
+                RESP_413.fetch_add(1, Ordering::Relaxed);
+            }
+            500 => {
+                RESP_500.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    // --- build response head ---
     let mut head = format!("HTTP/1.1 {}\r\n", status);
 
     let now = SystemTime::now();
@@ -159,8 +212,18 @@ fn enqueue_response(conn: &mut Conn, status: &str, headers: &[(&str, String)], b
         head.push_str("Connection: keep-alive\r\n");
     }
     head.push_str("\r\n");
+
+    // --- queue bytes ---
     conn.out_buf.extend_from_slice(head.as_bytes());
     conn.out_buf.extend_from_slice(body);
+
+    // concise access log: fd, status, queued bytes
+    println!(
+        "fd={} -> {} (queued {} bytes)",
+        conn.stream.as_raw_fd(),
+        status,
+        head.len() + body.len()
+    );
 }
 
 fn load_error_body(code: u16, reason: &str) -> Vec<u8> {
@@ -283,7 +346,7 @@ pub fn run() -> Result<()> {
     // 4) event buffer
     const MAX_EVENTS: usize = 128;
     let mut events = zeroed_events(MAX_EVENTS);
-
+    let mut last_dump = Instant::now();
     // 5) loop
     loop {
         let n = ep.wait(&mut events, 250)?;
@@ -368,6 +431,7 @@ pub fn run() -> Result<()> {
             }
         }
         sweep_timeouts(&ep, &mut conns);
+        print_metrics_tick(&mut last_dump);
     }
 }
 
@@ -432,9 +496,7 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
 
                 // Copy data from tmp to in_buf ~~and out_buf~~
                 conn.in_buf.extend_from_slice(&tmp[..nread]);
-
-                // (echo disabled: we’re moving to real HTTP response)
-                // conn.out_buf.extend_from_slice(&tmp[..nread]);
+                BYTES_IN.fetch_add(nread as u64, Ordering::Relaxed);
 
                 // Update last_activity time
                 conn.touch();
@@ -551,6 +613,7 @@ fn write_all(conn: &mut Conn) -> WriteOutcome {
             Ok(nwrote) => {
                 conn.out_buf.drain(..nwrote);
                 conn.touch();
+                BYTES_OUT.fetch_add(nwrote as u64, Ordering::Relaxed);
                 conn.write_since = Some(Instant::now()); // mark write progress
                 println!(
                     "fd={} wrote {} bytes (out_remaining {})",
@@ -642,5 +705,28 @@ fn sweep_timeouts(ep: &Epoll, conns: &mut HashMap<RawFd, Conn>) {
     for (fd, why) in to_close {
         eprintln!("fd={} closing due to {}", fd, why);
         drop_conn(ep, conns, fd);
+    }
+}
+
+fn print_metrics_tick(last_dump: &mut Instant) {
+    let now = Instant::now();
+    if now.duration_since(*last_dump).as_secs() >= 10 {
+        let reqs = REQ_TOTAL.load(Ordering::Relaxed);
+        let in_b = BYTES_IN.load(Ordering::Relaxed);
+        let out_b = BYTES_OUT.load(Ordering::Relaxed);
+        let s200 = RESP_200.load(Ordering::Relaxed);
+        let s400 = RESP_400.load(Ordering::Relaxed);
+        let s403 = RESP_403.load(Ordering::Relaxed);
+        let s404 = RESP_404.load(Ordering::Relaxed);
+        let s405 = RESP_405.load(Ordering::Relaxed);
+        let s408 = RESP_408.load(Ordering::Relaxed);
+        let s413 = RESP_413.load(Ordering::Relaxed);
+        let s500 = RESP_500.load(Ordering::Relaxed);
+
+        println!(
+            "[metrics] reqs={} in={}B out={}B | 200={} 400={} 403={} 404={} 405={} 408={} 413={} 500={}",
+            reqs, in_b, out_b, s200, s400, s403, s404, s405, s408, s413, s500
+        );
+        *last_dump = now;
     }
 }

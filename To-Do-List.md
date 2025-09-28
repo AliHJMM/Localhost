@@ -33,7 +33,7 @@
 - [✅] **Connection reuse (keep-alive)**
 - [✅] **Timeouts**
 - [✅] **Error pages**
-- [ ] **Logging + counters**
+- [✅] **Logging + counters**
 
 ---
 
