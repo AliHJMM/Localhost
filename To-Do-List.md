@@ -32,7 +32,7 @@
 - [✅] **Router (hardcoded) + static files**
 - [✅] **Connection reuse (keep-alive)**
 - [✅] **Timeouts**
-- [ ] **Error pages**
+- [✅] **Error pages**
 - [ ] **Logging + counters**
 
 ---

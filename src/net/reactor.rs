@@ -11,6 +11,7 @@ use std::io::{ErrorKind, Read, Result, Write};
 use std::net::TcpListener;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
+
 use std::time::Instant;
 use std::time::SystemTime;
 
@@ -19,6 +20,7 @@ const HEADER_TIMEOUT_MS: u64 = 5_000;
 const WRITE_TIMEOUT_MS: u64 = 5_000;
 const MAX_INBUF: usize = 64 * 1024;
 const WWW_ROOT: &str = "www";
+const ERROR_DIR: &str = "www/errors";
 type ParseResult<T> = std::result::Result<T, &'static str>;
 
 fn find_headers_end(buf: &[u8]) -> Option<usize> {
@@ -161,6 +163,42 @@ fn enqueue_response(conn: &mut Conn, status: &str, headers: &[(&str, String)], b
     conn.out_buf.extend_from_slice(body);
 }
 
+fn load_error_body(code: u16, reason: &str) -> Vec<u8> {
+    let mut p = PathBuf::from(ERROR_DIR);
+    p.push(format!("{code}.html"));
+    match fs::read(&p) {
+        Ok(bytes) => bytes,
+        Err(_) => format!(
+            "<!doctype html>\
+             <title>{} {}</title>\
+             <h1>{} {}</h1>\
+             <p>The server returned an error.</p>\n",
+            code, reason, code, reason
+        )
+        .into_bytes(),
+    }
+}
+
+fn send_error_with_headers(
+    conn: &mut Conn,
+    code: u16,
+    reason: &str,
+    want_close: bool,
+    extra: &[(&str, String)],
+) {
+    let mut hdrs: Vec<(&str, String)> = Vec::with_capacity(2 + extra.len());
+    hdrs.push(("Content-Type", "text/html; charset=utf-8".into()));
+    hdrs.extend_from_slice(extra);
+    if want_close {
+        hdrs.push(("Connection", "close".into()));
+    }
+    let body = load_error_body(code, reason);
+    enqueue_response(conn, &format!("{code} {reason}"), &hdrs, &body);
+    if want_close {
+        conn.want_close = true;
+    }
+}
+
 fn handle_request(
     conn: &mut Conn,
     method: &str,
@@ -173,31 +211,15 @@ fn handle_request(
         .iter()
         .any(|(k, v)| k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close"));
 
-    // Small helper to enqueue errors with optional Connection: close
-    let mut send_error = |code: u16, reason: &str, detail: &str| {
-        let body = format!(
-            "<!doctype html><title>{} {}</title><h1>{} {}</h1><p>{}</p>\n",
-            code, reason, code, reason, detail
-        );
-        let mut hdrs = vec![("Content-Type", "text/html; charset=utf-8".into())];
-        if want_close {
-            hdrs.push(("Connection", "close".into()));
-        }
-        enqueue_response(
-            conn,
-            &format!("{} {}", code, reason),
-            &hdrs,
-            body.as_bytes(),
-        );
-        if want_close {
-            conn.want_close = true;
-        }
+    // shorthand
+    let send_err = |conn: &mut Conn, code: u16, reason: &str| {
+        send_error_with_headers(conn, code, reason, want_close, &[]);
     };
 
     match method {
         "GET" | "HEAD" => {
             let Some(path) = map_target_to_path(target) else {
-                send_error(400, "Bad Request", "Malformed path.");
+                send_err(conn, 400, "Bad Request");
                 return;
             };
 
@@ -218,35 +240,28 @@ fn handle_request(
                         }
                     }
                     Err(_) => {
-                        send_error(500, "Internal Server Error", "Failed to read file.");
+                        send_err(conn, 500, "Internal Server Error");
                     }
                 },
                 Ok(_) => {
-                    send_error(403, "Forbidden", "Directory listing disabled.");
+                    // directory (no listing)
+                    send_err(conn, 403, "Forbidden");
                 }
                 Err(_) => {
-                    send_error(404, "Not Found", "File not found.");
+                    send_err(conn, 404, "Not Found");
                 }
             }
         }
         _ => {
             let allow = "GET, HEAD";
-            let body = format!(
-                "<!doctype html><title>405 Method Not Allowed</title>\
-                 <h1>405 Method Not Allowed</h1><p>Allowed: {}</p>",
-                allow
+            // For 405, we’ll close to avoid having to drain an unknown body
+            send_error_with_headers(
+                conn,
+                405,
+                "Method Not Allowed",
+                true, // force close
+                &[("Allow", allow.into())],
             );
-            let mut hdrs = vec![
-                ("Content-Type", "text/html; charset=utf-8".into()),
-                ("Allow", allow.into()),
-            ];
-            if want_close {
-                hdrs.push(("Connection", "close".into()));
-            }
-            enqueue_response(conn, "405 Method Not Allowed", &hdrs, body.as_bytes());
-            if want_close {
-                conn.want_close = true;
-            }
         }
     }
 }
@@ -292,29 +307,39 @@ pub fn run() -> Result<()> {
 
             // readable?
             if (evbits & IN) != 0 {
-                // Read, and know if we just created data to send
-                let outcome = if let Some(conn) = conns.get_mut(&fd) {
-                    read_all(conn)
-                } else {
-                    let _ = ep.delete(fd);
-                    ReadOutcome::Continue
-                };
+                // If we're already writing a response (e.g., error), ignore further reads
+                let is_writing = conns
+                    .get(&fd)
+                    .map(|c| matches!(c.state, ConnState::Writing))
+                    .unwrap_or(false);
 
-                match outcome {
-                    ReadOutcome::Close => {
-                        drop_conn(&ep, &mut conns, fd);
-                    }
-                    ReadOutcome::WantWrite => {
-                        // transition to Writing
-                        if let Some(conn) = conns.get_mut(&fd) {
-                            conn.state = ConnState::Writing;
-                            if conn.write_since.is_none() {
-                                conn.write_since = Some(Instant::now());
-                            }
+                if is_writing {
+                    // do nothing; we'll flush via OUT
+                } else {
+                    // Read, and know if we just created data to send
+                    let outcome = if let Some(conn) = conns.get_mut(&fd) {
+                        read_all(conn)
+                    } else {
+                        let _ = ep.delete(fd);
+                        ReadOutcome::Continue
+                    };
+
+                    match outcome {
+                        ReadOutcome::Close => {
+                            drop_conn(&ep, &mut conns, fd);
                         }
-                        let _ = ep.modify(fd, IN | OUT | RDHUP);
+                        ReadOutcome::WantWrite => {
+                            // transition to Writing
+                            if let Some(conn) = conns.get_mut(&fd) {
+                                conn.state = ConnState::Writing;
+                                if conn.write_since.is_none() {
+                                    conn.write_since = Some(Instant::now());
+                                }
+                            }
+                            let _ = ep.modify(fd, IN | OUT | RDHUP);
+                        }
+                        ReadOutcome::Continue => { /* stay as-is */ }
                     }
-                    ReadOutcome::Continue => { /* stay as-is */ }
                 }
             }
 
@@ -390,14 +415,16 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
             }
             // nread = Number of bytes kernel wrote to tmp
             Ok(nread) => {
-                // Close if it exceeds MAX_INBUF
+                // If exceeding MAX_INBUF → 413 and close
                 if conn.in_buf.len() + nread > MAX_INBUF {
                     eprintln!(
-                        "fd={} exceeded MAX_INBUF ({} bytes) — closing",
+                        "fd={} exceeded MAX_INBUF ({} bytes) — 413 Payload Too Large",
                         conn.stream.as_raw_fd(),
                         MAX_INBUF
                     );
-                    return ReadOutcome::Close;
+                    // best-effort 413; always close afterwards
+                    send_error_with_headers(conn, 413, "Payload Too Large", true, &[]);
+                    return ReadOutcome::WantWrite;
                 }
 
                 // Check if empty so we subscribe to EPOLLOUT
@@ -466,18 +493,20 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
                                     conn.in_buf.clear();
                                     conn.headers_end = None;
 
-                                    // we queued bytes → ensure we flip to EPOLLOUT
+                                    // we queued bytes → flip to EPOLLOUT and stop reading more from the socket now
                                     if was_empty && !conn.out_buf.is_empty() {
-                                        produced_write = true;
+                                        return ReadOutcome::WantWrite;
                                     }
                                 }
                                 Err(msg) => {
                                     eprintln!(
-                                        "fd={} bad request: {} — closing",
+                                        "fd={} bad request: {}",
                                         conn.stream.as_raw_fd(),
                                         msg
                                     );
-                                    return ReadOutcome::Close; // later: send 400 page
+                                    // 400 Bad Request; close after flush
+                                    send_error_with_headers(conn, 400, "Bad Request", true, &[]);
+                                    return ReadOutcome::WantWrite;
                                 }
                             }
                         }
