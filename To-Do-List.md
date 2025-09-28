@@ -31,7 +31,7 @@
 
 - [✅] **Router (hardcoded) + static files**
 - [✅] **Connection reuse (keep-alive)**
-- [ ] **Timeouts**
+- [✅] **Timeouts**
 - [ ] **Error pages**
 - [ ] **Logging + counters**
 

@@ -11,8 +11,12 @@ use std::io::{ErrorKind, Read, Result, Write};
 use std::net::TcpListener;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use std::time::SystemTime;
 
+const IDLE_TIMEOUT_MS: u64 = 15_000;
+const HEADER_TIMEOUT_MS: u64 = 5_000;
+const WRITE_TIMEOUT_MS: u64 = 5_000;
 const MAX_INBUF: usize = 64 * 1024;
 const WWW_ROOT: &str = "www";
 type ParseResult<T> = std::result::Result<T, &'static str>;
@@ -267,7 +271,7 @@ pub fn run() -> Result<()> {
 
     // 5) loop
     loop {
-        let n = ep.wait(&mut events, 1000)?;
+        let n = ep.wait(&mut events, 250)?;
         for i in 0..n {
             let ev = events[i];
             let fd = ev.u64 as RawFd;
@@ -304,6 +308,9 @@ pub fn run() -> Result<()> {
                         // transition to Writing
                         if let Some(conn) = conns.get_mut(&fd) {
                             conn.state = ConnState::Writing;
+                            if conn.write_since.is_none() {
+                                conn.write_since = Some(Instant::now());
+                            }
                         }
                         let _ = ep.modify(fd, IN | OUT | RDHUP);
                     }
@@ -325,6 +332,7 @@ pub fn run() -> Result<()> {
                     WriteOutcome::Done => {
                         if let Some(conn) = conns.get_mut(&fd) {
                             conn.state = ConnState::Reading;
+                            conn.write_since = None; // clear write timer
                         }
                         let _ = ep.modify(fd, IN | RDHUP);
                     }
@@ -334,6 +342,7 @@ pub fn run() -> Result<()> {
                 }
             }
         }
+        sweep_timeouts(&ep, &mut conns);
     }
 }
 
@@ -513,14 +522,15 @@ fn write_all(conn: &mut Conn) -> WriteOutcome {
             Ok(nwrote) => {
                 conn.out_buf.drain(..nwrote);
                 conn.touch();
+                conn.write_since = Some(Instant::now()); // mark write progress
                 println!(
                     "fd={} wrote {} bytes (out_remaining {})",
                     conn.stream.as_raw_fd(),
                     nwrote,
                     conn.out_buf.len()
                 );
-                // keep looping if kernel buffer fills, next write will WouldBlock
             }
+
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 return WriteOutcome::KeepWriting;
             }
@@ -542,5 +552,66 @@ fn drop_conn(ep: &Epoll, conns: &mut HashMap<RawFd, Conn>, fd: RawFd) {
     if let Some(c) = conns.remove(&fd) {
         println!("fd={} closed by peer", fd);
         let _ = c.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+fn sweep_timeouts(ep: &Epoll, conns: &mut HashMap<RawFd, Conn>) {
+    let now = Instant::now();
+    let mut to_close: Vec<(RawFd, &'static str)> = Vec::new();
+
+    for (&fd, conn) in conns.iter_mut() {
+        let idle_ms = now
+            .saturating_duration_since(conn.last_activity)
+            .as_millis() as u64;
+
+        match conn.state {
+            ConnState::Reading => {
+                // keep-alive idle: no activity for too long and nothing buffered
+                if conn.in_buf.is_empty() && idle_ms > IDLE_TIMEOUT_MS {
+                    to_close.push((fd, "idle timeout"));
+                    continue;
+                }
+                // header timeout: client started but never finished headers
+                if conn.headers_end.is_none()
+                    && !conn.in_buf.is_empty()
+                    && idle_ms > HEADER_TIMEOUT_MS
+                {
+                    // best-effort 408 then close; also flip to Writing so it flushes
+                    let body = b"<!doctype html><title>408 Request Timeout</title>\
+             <h1>408 Request Timeout</h1><p>Header timeout.</p>";
+                    let hdrs = [
+                        ("Content-Type", "text/html; charset=utf-8".into()),
+                        ("Connection", "close".into()),
+                    ];
+                    enqueue_response(conn, "408 Request Timeout", &hdrs, body);
+                    conn.want_close = true;
+                    // ensure we actually write it out
+                    conn.state = ConnState::Writing;
+                    conn.write_since = Some(now);
+                    let _ = ep.modify(fd, IN | OUT | RDHUP);
+                }
+            }
+            ConnState::Writing => {
+                // write timeout: stalled writes
+                if let Some(since) = conn.write_since {
+                    let write_ms = now.saturating_duration_since(since).as_millis() as u64;
+                    if write_ms > WRITE_TIMEOUT_MS {
+                        to_close.push((fd, "write timeout"));
+                        continue;
+                    }
+                } else {
+                    // entered writing but no progress recorded
+                    if idle_ms > WRITE_TIMEOUT_MS {
+                        to_close.push((fd, "write timeout (no progress)"));
+                        continue;
+                    }
+                }
+            }
+        }
+    }
+
+    for (fd, why) in to_close {
+        eprintln!("fd={} closing due to {}", fd, why);
+        drop_conn(ep, conns, fd);
     }
 }

@@ -17,6 +17,7 @@ pub struct Conn {
     pub want_close: bool,             // Flag to close after writing
     pub headers_end: Option<usize>,   // Position of the end of headers in in_buf
     pub current_req: Option<Request>, // Parsed HTTP Request
+    pub write_since: Option<Instant>, // When did we start writing
 }
 
 // Parsed HTTP Request
@@ -40,6 +41,7 @@ impl Conn {
             want_close: false,
             headers_end: None,
             current_req: None,
+            write_since: None,
         }
     }
 
