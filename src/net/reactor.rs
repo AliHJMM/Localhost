@@ -20,6 +20,7 @@ const IDLE_TIMEOUT_MS: u64 = 15_000;
 const HEADER_TIMEOUT_MS: u64 = 5_000;
 const WRITE_TIMEOUT_MS: u64 = 5_000;
 const MAX_INBUF: usize = 64 * 1024;
+const SMALL_BODY_MAX: usize = 8 * 1024;
 const WWW_ROOT: &str = "www";
 const ERROR_DIR: &str = "www/errors";
 type ParseResult<T> = std::result::Result<T, &'static str>;
@@ -268,6 +269,7 @@ fn handle_request(
     target: &str,
     _version: &str,
     _headers: &[(String, String)],
+    body: Option<&[u8]>,
 ) {
     // Honor client-initiated close
     let want_close = _headers
@@ -281,6 +283,7 @@ fn handle_request(
 
     match method {
         "GET" | "HEAD" => {
+            // existing static file handling...
             let Some(path) = map_target_to_path(target) else {
                 send_err(conn, 400, "Bad Request");
                 return;
@@ -315,8 +318,28 @@ fn handle_request(
                 }
             }
         }
+
+        "POST" => {
+            // Small-body POST handler: just confirm the size we received.
+            // You can change this to route/CGI/json later.
+            let received = body.map(|b| b.len()).unwrap_or(0);
+            let msg = format!(
+                "<!doctype html><title>POST OK</title>\
+             <h1>POST received</h1><p>Body bytes: {}</p>",
+                received
+            );
+            let mut hdrs = vec![("Content-Type", "text/html; charset=utf-8".into())];
+            if want_close {
+                hdrs.push(("Connection", "close".into()));
+            }
+            enqueue_response(conn, "200 OK", &hdrs, msg.as_bytes());
+            if want_close {
+                conn.want_close = true;
+            }
+        }
+
         _ => {
-            let allow = "GET, HEAD";
+            let allow = "GET, HEAD, POST";
             // For 405, we’ll close to avoid having to drain an unknown body
             send_error_with_headers(
                 conn,
@@ -541,23 +564,86 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
                                     }
 
                                     // ------- enqueue fixed 200 OK response -------
+                                    // ------- dispatch (wait for body if POST with Content-Length) -------
+                                    // ------- dispatch (wait for body if POST with Content-Length) -------
                                     if let Some(req) = conn.current_req.take() {
+                                        let method_is_post =
+                                            req.method.eq_ignore_ascii_case("POST");
+                                        let k = conn.headers_end.expect("headers_end set");
+
+                                        // Optional small body buffer (owned) to avoid borrow conflicts
+                                        let mut body_buf: Option<Vec<u8>> = None;
+
+                                        if method_is_post {
+                                            // Content-Length is required for now (chunked comes later)
+                                            let cl_opt = req
+                                                .headers
+                                                .iter()
+                                                .find(|(k, _)| {
+                                                    k.eq_ignore_ascii_case("content-length")
+                                                })
+                                                .and_then(|(_, v)| v.parse::<usize>().ok());
+
+                                            // 411 if missing
+                                            let Some(cl) = cl_opt else {
+                                                send_error_with_headers(
+                                                    conn,
+                                                    411,
+                                                    "Length Required",
+                                                    true,
+                                                    &[],
+                                                );
+                                                return ReadOutcome::WantWrite;
+                                            };
+
+                                            // 413 if over our small-body path
+                                            if cl > SMALL_BODY_MAX {
+                                                send_error_with_headers(
+                                                    conn,
+                                                    413,
+                                                    "Payload Too Large",
+                                                    true,
+                                                    &[],
+                                                );
+                                                return ReadOutcome::WantWrite;
+                                            }
+
+                                            // Do we already have the full body in in_buf?
+                                            let have = conn.in_buf.len().saturating_sub(k);
+                                            if have < cl {
+                                                // Not yet — keep reading; restore req and continue
+                                                conn.current_req = Some(req);
+                                                continue;
+                                            }
+
+                                            // Body complete: copy into owned Vec to avoid &mut/& borrow issues
+                                            body_buf = Some(conn.in_buf[k..k + cl].to_vec());
+
+                                            // Drain exactly headers + body (supporting future pipelining)
+                                            conn.in_buf.drain(..k + cl);
+                                        } else {
+                                            // No body to wait for; just drain headers
+                                            conn.in_buf.drain(..k);
+                                        }
+
+                                        // Call the handler now that we have everything needed
+                                        let body_opt = body_buf.as_deref();
                                         handle_request(
                                             conn,
                                             &req.method,
                                             &req.target,
                                             &req.version,
                                             &req.headers,
+                                            body_opt,
                                         );
-                                    }
 
-                                    // consume this request (simple keep-alive for now)
-                                    conn.in_buf.clear();
-                                    conn.headers_end = None;
+                                        // Reset for next request on this connection
+                                        conn.headers_end = None;
 
-                                    // we queued bytes → flip to EPOLLOUT and stop reading more from the socket now
-                                    if was_empty && !conn.out_buf.is_empty() {
-                                        return ReadOutcome::WantWrite;
+                                        // Flip to EPOLLOUT if we queued bytes
+                                        if was_empty && !conn.out_buf.is_empty() {
+                                            return ReadOutcome::WantWrite;
+                                        }
                                     }
                                 }
                                 Err(msg) => {
@@ -571,6 +657,81 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
                                     return ReadOutcome::WantWrite;
                                 }
                             }
+                        }
+                    }
+                } else if conn.current_req.is_some() {
+                    // We already have headers and a pending request; see if the body is now complete.
+                    let was_empty = conn.out_buf.is_empty(); // keep same flip-to-write behavior
+                    let k = conn
+                        .headers_end
+                        .expect("headers_end present with current_req");
+                    let mut req = conn.current_req.take().unwrap();
+
+                    if req.method.eq_ignore_ascii_case("POST") {
+                        // Require Content-Length for now (chunked support coming later)
+                        let cl_opt = req
+                            .headers
+                            .iter()
+                            .find(|(h, _)| h.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, v)| v.parse::<usize>().ok());
+
+                        // 411 if missing
+                        let Some(cl) = cl_opt else {
+                            send_error_with_headers(conn, 411, "Length Required", true, &[]);
+                            return ReadOutcome::WantWrite;
+                        };
+
+                        // 413 if too large for small-body path
+                        if cl > SMALL_BODY_MAX {
+                            send_error_with_headers(conn, 413, "Payload Too Large", true, &[]);
+                            return ReadOutcome::WantWrite;
+                        }
+
+                        // Do we have the full body now?
+                        let have = conn.in_buf.len().saturating_sub(k);
+                        if have < cl {
+                            // Still not complete: keep waiting
+                            conn.current_req = Some(req);
+                            // keep reading this socket
+                        } else {
+                            // Body complete: copy to owned Vec to avoid &mut/& borrow issues
+                            let body_vec = conn.in_buf[k..k + cl].to_vec();
+
+                            // Drain exactly headers+body (keeps any pipelined bytes for next request)
+                            conn.in_buf.drain(..k + cl);
+
+                            // Dispatch
+                            handle_request(
+                                conn,
+                                &req.method,
+                                &req.target,
+                                &req.version,
+                                &req.headers,
+                                Some(&body_vec),
+                            );
+
+                            // Reset parser state
+                            conn.headers_end = None;
+
+                            // If we queued bytes, flip to EPOLLOUT now
+                            if was_empty && !conn.out_buf.is_empty() {
+                                return ReadOutcome::WantWrite;
+                            }
+                        }
+                    } else {
+                        // Non-POST here is unlikely, but be defensive: drain headers and handle.
+                        conn.in_buf.drain(..k);
+                        handle_request(
+                            conn,
+                            &req.method,
+                            &req.target,
+                            &req.version,
+                            &req.headers,
+                            None,
+                        );
+                        conn.headers_end = None;
+                        if was_empty && !conn.out_buf.is_empty() {
+                            return ReadOutcome::WantWrite;
                         }
                     }
                 }

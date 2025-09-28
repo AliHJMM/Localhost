@@ -39,7 +39,7 @@
 
 ## Phase E — Polish Core
 
-- [ ] **Small body handling (POST)**
+- [✅] **Small body handling (POST)**
 - [ ] **Chunked transfer decoding**
 - [ ] **Back-pressure guard**
 
