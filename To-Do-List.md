@@ -29,7 +29,7 @@
 
 ## Phase D — Useful Server
 
-- [ ] **Router (hardcoded) + static files**
+- [✅] **Router (hardcoded) + static files**
 - [ ] **Connection reuse (keep-alive)**
 - [ ] **Timeouts**
 - [ ] **Error pages**

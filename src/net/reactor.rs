@@ -5,11 +5,14 @@ use super::epoll::{zeroed_events, Epoll, ERR, HUP, IN, OUT, RDHUP};
 use super::listener::bind_nonblocking;
 
 use std::collections::HashMap;
+use std::fs;
 use std::io::{ErrorKind, Read, Result, Write};
 use std::net::TcpListener;
 use std::os::fd::{AsRawFd, RawFd};
+use std::path::{Path, PathBuf};
 
 const MAX_INBUF: usize = 64 * 1024;
+const WWW_ROOT: &str = "www";
 type ParseResult<T> = std::result::Result<T, &'static str>;
 
 fn find_headers_end(buf: &[u8]) -> Option<usize> {
@@ -68,6 +71,148 @@ fn parse_request(
         version.to_string(),
         headers,
     ))
+}
+
+fn guess_mime(p: &Path) -> &'static str {
+    match p.extension().and_then(|e| e.to_str()).unwrap_or_default() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" => "application/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn map_target_to_path(target: &str) -> Option<PathBuf> {
+    let path_part = target.split('?').next().unwrap_or("/");
+    if !path_part.starts_with('/') {
+        return None;
+    }
+
+    let rel = &path_part[1..];
+
+    let mut pb = PathBuf::from(WWW_ROOT);
+
+    for seg in Path::new(rel) {
+        let s = seg.to_string_lossy();
+        if s == ".." {
+            return None;
+        }
+        if !s.is_empty() {
+            pb.push(&*s);
+        }
+    }
+
+    let is_dirish = path_part.ends_with('/') || rel.is_empty();
+    if is_dirish {
+        pb.push("index.html");
+    } else if let Ok(meta) = fs::metadata(&pb) {
+        if meta.is_dir() {
+            pb.push("index.html");
+        }
+    }
+
+    Some(pb)
+}
+
+fn enqueue_response(conn: &mut Conn, status: &str, headers: &[(&str, String)], body: &[u8]) {
+    let mut head = format!("HTTP/1.1 {}\r\n", status);
+
+    let mut has_cl = false;
+    let mut has_conn = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("Content-Length") {
+            has_cl = true;
+        }
+        if k.eq_ignore_ascii_case("Connection") {
+            has_conn = true;
+        }
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+    if !has_cl {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    if !has_conn {
+        head.push_str("Connection: keep-alive\r\n");
+    }
+    head.push_str("\r\n");
+    conn.out_buf.extend_from_slice(head.as_bytes());
+    conn.out_buf.extend_from_slice(body);
+}
+
+fn enqueue_error(conn: &mut Conn, code: u16, reason: &str, detail: &str) {
+    let body = format!(
+        "<!doctype html><title>{} {}</title><h1>{} {}</h1><p>{}</p>\n",
+        code, reason, code, reason, detail
+    );
+    enqueue_response(
+        conn,
+        &format!("{} {}", code, reason),
+        &[("Content-Type", "text/html; charset=utf-8".into())],
+        body.as_bytes(),
+    );
+}
+
+fn handle_request(
+    conn: &mut Conn,
+    method: &str,
+    target: &str,
+    _version: &str,
+    _headers: &[(String, String)],
+) {
+    match method {
+        "GET" | "HEAD" => {
+            let Some(path) = map_target_to_path(target) else {
+                enqueue_error(conn, 400, "Bad Request", "Malformed path.");
+                return;
+            };
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => match fs::read(&path) {
+                    Ok(mut bytes) => {
+                        let mime = guess_mime(&path).to_string();
+                        if method == "HEAD" {
+                            bytes.clear();
+                        }
+                        enqueue_response(conn, "200 OK", &[("Content-Type", mime)], &bytes);
+                    }
+                    Err(_) => {
+                        enqueue_error(conn, 500, "Internal Server Error", "Failed to read file.");
+                    }
+                },
+                Ok(_) => {
+                    enqueue_error(conn, 403, "Forbidden", "Directory listing disabled.");
+                }
+                Err(_) => {
+                    enqueue_error(conn, 404, "Not Found", "File not found.");
+                }
+            }
+        }
+        _ => {
+            let allow = "GET, HEAD";
+            let body = format!(
+                "<!doctype html><title>405 Method Not Allowed</title>\
+                 <h1>405 Method Not Allowed</h1><p>Allowed: {}</p>",
+                allow
+            );
+            enqueue_response(
+                conn,
+                "405 Method Not Allowed",
+                &[
+                    ("Content-Type", "text/html; charset=utf-8".into()),
+                    ("Allow", allow.into()),
+                ],
+                body.as_bytes(),
+            );
+        }
+    }
 }
 
 // Runs the Single-threaded Non-blocking Loop
@@ -266,27 +411,24 @@ fn read_all(conn: &mut Conn) -> ReadOutcome {
                                     }
 
                                     // ------- enqueue fixed 200 OK response -------
-                                    let body = b"Hello from epoll server!\n";
-                                    let header = format!(
-                                        "HTTP/1.1 200 OK\r\n\
-                                         Content-Type: text/plain; charset=utf-8\r\n\
-                                         Content-Length: {}\r\n\
-                                         Connection: keep-alive\r\n\
-                                         \r\n",
-                                        body.len()
-                                    );
-                                    conn.out_buf.extend_from_slice(header.as_bytes());
-                                    conn.out_buf.extend_from_slice(body);
+                                    if let Some(req) = conn.current_req.take() {
+                                        handle_request(
+                                            conn,
+                                            &req.method,
+                                            &req.target,
+                                            &req.version,
+                                            &req.headers,
+                                        );
+                                    }
+
+                                    // consume this request (simple keep-alive for now)
+                                    conn.in_buf.clear();
+                                    conn.headers_end = None;
 
                                     // we queued bytes → ensure we flip to EPOLLOUT
                                     if was_empty && !conn.out_buf.is_empty() {
                                         produced_write = true;
                                     }
-
-                                    // consume this request (simple keep-alive: clear buffers/markers)
-                                    conn.in_buf.clear();
-                                    conn.headers_end = None;
-                                    conn.current_req = None;
                                 }
                                 Err(msg) => {
                                     eprintln!(
