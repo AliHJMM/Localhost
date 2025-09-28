@@ -4,12 +4,14 @@ use super::conn::{Conn, ConnState};
 use super::epoll::{zeroed_events, Epoll, ERR, HUP, IN, OUT, RDHUP};
 use super::listener::bind_nonblocking;
 
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Read, Result, Write};
 use std::net::TcpListener;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const MAX_INBUF: usize = 64 * 1024;
 const WWW_ROOT: &str = "www";
@@ -123,6 +125,13 @@ fn map_target_to_path(target: &str) -> Option<PathBuf> {
 fn enqueue_response(conn: &mut Conn, status: &str, headers: &[(&str, String)], body: &[u8]) {
     let mut head = format!("HTTP/1.1 {}\r\n", status);
 
+    let now = SystemTime::now();
+    let dt: DateTime<Utc> = now.into();
+    head.push_str(&format!(
+        "Date: {}\r\n",
+        dt.format("%a, %d %b %Y %H:%M:%S GMT")
+    ));
+    head.push_str("Server: localhost-rs/0.1\r\n");
     let mut has_cl = false;
     let mut has_conn = false;
     for (k, v) in headers {
@@ -148,19 +157,6 @@ fn enqueue_response(conn: &mut Conn, status: &str, headers: &[(&str, String)], b
     conn.out_buf.extend_from_slice(body);
 }
 
-fn enqueue_error(conn: &mut Conn, code: u16, reason: &str, detail: &str) {
-    let body = format!(
-        "<!doctype html><title>{} {}</title><h1>{} {}</h1><p>{}</p>\n",
-        code, reason, code, reason, detail
-    );
-    enqueue_response(
-        conn,
-        &format!("{} {}", code, reason),
-        &[("Content-Type", "text/html; charset=utf-8".into())],
-        body.as_bytes(),
-    );
-}
-
 fn handle_request(
     conn: &mut Conn,
     method: &str,
@@ -168,12 +164,39 @@ fn handle_request(
     _version: &str,
     _headers: &[(String, String)],
 ) {
+    // Honor client-initiated close
+    let want_close = _headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close"));
+
+    // Small helper to enqueue errors with optional Connection: close
+    let mut send_error = |code: u16, reason: &str, detail: &str| {
+        let body = format!(
+            "<!doctype html><title>{} {}</title><h1>{} {}</h1><p>{}</p>\n",
+            code, reason, code, reason, detail
+        );
+        let mut hdrs = vec![("Content-Type", "text/html; charset=utf-8".into())];
+        if want_close {
+            hdrs.push(("Connection", "close".into()));
+        }
+        enqueue_response(
+            conn,
+            &format!("{} {}", code, reason),
+            &hdrs,
+            body.as_bytes(),
+        );
+        if want_close {
+            conn.want_close = true;
+        }
+    };
+
     match method {
         "GET" | "HEAD" => {
             let Some(path) = map_target_to_path(target) else {
-                enqueue_error(conn, 400, "Bad Request", "Malformed path.");
+                send_error(400, "Bad Request", "Malformed path.");
                 return;
             };
+
             match fs::metadata(&path) {
                 Ok(meta) if meta.is_file() => match fs::read(&path) {
                     Ok(mut bytes) => {
@@ -181,17 +204,24 @@ fn handle_request(
                         if method == "HEAD" {
                             bytes.clear();
                         }
-                        enqueue_response(conn, "200 OK", &[("Content-Type", mime)], &bytes);
+                        let mut hdrs = vec![("Content-Type", mime)];
+                        if want_close {
+                            hdrs.push(("Connection", "close".into()));
+                        }
+                        enqueue_response(conn, "200 OK", &hdrs, &bytes);
+                        if want_close {
+                            conn.want_close = true;
+                        }
                     }
                     Err(_) => {
-                        enqueue_error(conn, 500, "Internal Server Error", "Failed to read file.");
+                        send_error(500, "Internal Server Error", "Failed to read file.");
                     }
                 },
                 Ok(_) => {
-                    enqueue_error(conn, 403, "Forbidden", "Directory listing disabled.");
+                    send_error(403, "Forbidden", "Directory listing disabled.");
                 }
                 Err(_) => {
-                    enqueue_error(conn, 404, "Not Found", "File not found.");
+                    send_error(404, "Not Found", "File not found.");
                 }
             }
         }
@@ -202,15 +232,17 @@ fn handle_request(
                  <h1>405 Method Not Allowed</h1><p>Allowed: {}</p>",
                 allow
             );
-            enqueue_response(
-                conn,
-                "405 Method Not Allowed",
-                &[
-                    ("Content-Type", "text/html; charset=utf-8".into()),
-                    ("Allow", allow.into()),
-                ],
-                body.as_bytes(),
-            );
+            let mut hdrs = vec![
+                ("Content-Type", "text/html; charset=utf-8".into()),
+                ("Allow", allow.into()),
+            ];
+            if want_close {
+                hdrs.push(("Connection", "close".into()));
+            }
+            enqueue_response(conn, "405 Method Not Allowed", &hdrs, body.as_bytes());
+            if want_close {
+                conn.want_close = true;
+            }
         }
     }
 }
