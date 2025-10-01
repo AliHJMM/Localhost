@@ -1,3 +1,6 @@
+#[cfg(unix)]
+mod engine;
+
 mod net;
 
 fn main() {

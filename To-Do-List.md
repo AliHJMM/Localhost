@@ -44,12 +44,3 @@
 - [ ] **Back-pressure guard**
 
 ---
-
-## Quick Self-Tests
-
-- [ ] **Raw socket:** `nc` or `telnet`.
-- [ ] **Basic HTTP:** `curl -i /` and `/missing`.
-- [ ] **Keep-alive:** two `curl` requests over one connection.
-- [ ] **Slow client:** `curl --limit-rate 5k -T bigfile ...`.
-
----
