@@ -16,6 +16,74 @@ pub enum ReadOutcome {
     Close,
 }
 
+fn parse_chunked_body(
+    buf: &[u8],
+    start: usize,
+    max_total: usize,
+) -> Result<Option<(Vec<u8>, usize)>, &'static str> {
+    let mut i = start;
+    let mut out = Vec::new();
+
+    loop {
+        // Find next CRLF to get the chunk-size line
+        let mut j = i;
+        while j + 1 < buf.len() && !(buf[j] == b'\r' && buf[j + 1] == b'\n') {
+            j += 1;
+        }
+        if j + 1 >= buf.len() {
+            return Ok(None); // need more bytes for a full size line
+        }
+
+        // Parse hex length (ignore any chunk extensions after ';')
+        let size_line = &buf[i..j];
+        let semi = size_line
+            .iter()
+            .position(|&b| b == b';')
+            .unwrap_or(size_line.len());
+        let hex = std::str::from_utf8(&size_line[..semi]).map_err(|_| "non-utf8 chunk size")?;
+        let size = usize::from_str_radix(hex.trim(), 16).map_err(|_| "bad hex chunk size")?;
+
+        i = j + 2; // skip CRLF after size line
+
+        if size == 0 {
+            let mut k = i;
+            // Search for CRLF CRLF
+            while k + 3 < buf.len()
+                && !(buf[k] == b'\r'
+                    && buf[k + 1] == b'\n'
+                    && buf[k + 2] == b'\r'
+                    && buf[k + 3] == b'\n')
+            {
+                k += 1;
+            }
+            if k + 3 >= buf.len() {
+                // Not enough to finish trailers yet
+                return Ok(None);
+            }
+            let consumed = k + 4; // up to and including the final CRLF
+            return Ok(Some((out, consumed)));
+        }
+
+        // Need size bytes + trailing CRLF
+        if i + size + 2 > buf.len() {
+            return Ok(None); // wait for more data
+        }
+
+        // Copy chunk data
+        let end = i + size;
+        out.extend_from_slice(&buf[i..end]);
+        if out.len() > max_total {
+            return Err("body too large");
+        }
+
+        // Check the trailing CRLF
+        if !(buf[end] == b'\r' && buf[end + 1] == b'\n') {
+            return Err("missing CRLF after chunk data");
+        }
+        i = end + 2; // advance to next chunk-size line
+    }
+}
+
 pub(crate) fn read_all(conn: &mut Conn) -> ReadOutcome {
     // Temp Array with Zeroed Data, Here Kernel writes data read from socket
     // We then copy it to in_buf and output to out_buf
@@ -94,27 +162,121 @@ pub(crate) fn read_all(conn: &mut Conn) -> ReadOutcome {
 
                                     // ------- enqueue fixed 200 OK response -------
                                     // ------- dispatch (wait for body if POST with Content-Length) -------
-                                    // ------- dispatch (wait for body if POST with Content-Length) -------
                                     if let Some(req) = conn.current_req.take() {
-                                        let method_is_post =
-                                            req.method.eq_ignore_ascii_case("POST");
                                         let k = conn.headers_end.expect("headers_end set");
 
-                                        // Optional small body buffer (owned) to avoid borrow conflicts
-                                        let mut body_buf: Option<Vec<u8>> = None;
-
-                                        if method_is_post {
-                                            // Content-Length is required for now (chunked comes later)
+                                        if req.method.eq_ignore_ascii_case("POST") {
+                                            let te_is_chunked =
+                                                req.headers.iter().any(|(key, val)| {
+                                                    key.eq_ignore_ascii_case("transfer-encoding")
+                                                        && val
+                                                            .to_ascii_lowercase()
+                                                            .contains("chunked")
+                                                });
                                             let cl_opt = req
                                                 .headers
                                                 .iter()
-                                                .find(|(k, _)| {
-                                                    k.eq_ignore_ascii_case("content-length")
+                                                .find(|(key, _)| {
+                                                    key.eq_ignore_ascii_case("content-length")
                                                 })
                                                 .and_then(|(_, v)| v.parse::<usize>().ok());
 
-                                            // 411 if missing
-                                            let Some(cl) = cl_opt else {
+                                            // Conflict: both present -> 400
+                                            if te_is_chunked && cl_opt.is_some() {
+                                                send_error_with_headers(
+                                                    conn,
+                                                    400,
+                                                    "Bad Request",
+                                                    true,
+                                                    &[],
+                                                );
+                                                return ReadOutcome::WantWrite;
+                                            }
+
+                                            if te_is_chunked {
+                                                match parse_chunked_body(
+                                                    &conn.in_buf,
+                                                    k,
+                                                    SMALL_BODY_MAX,
+                                                ) {
+                                                    Ok(Some((body, consumed))) => {
+                                                        // Drain exactly headers + chunked body (including trailers)
+                                                        conn.in_buf.drain(..consumed);
+
+                                                        handle_request(
+                                                            conn,
+                                                            &req.method,
+                                                            &req.target,
+                                                            &req.version,
+                                                            &req.headers,
+                                                            Some(&body),
+                                                        );
+
+                                                        conn.headers_end = None;
+
+                                                        if was_empty && !conn.out_buf.is_empty() {
+                                                            return ReadOutcome::WantWrite;
+                                                        }
+                                                    }
+                                                    Ok(None) => {
+                                                        // Need more bytes; restore req and continue reading
+                                                        conn.current_req = Some(req);
+                                                        continue;
+                                                    }
+                                                    Err(msg) => {
+                                                        let (code, reason) =
+                                                            if msg == "body too large" {
+                                                                (413, "Payload Too Large")
+                                                            } else {
+                                                                (400, "Bad Request")
+                                                            };
+                                                        send_error_with_headers(
+                                                            conn,
+                                                            code,
+                                                            reason,
+                                                            true,
+                                                            &[],
+                                                        );
+                                                        return ReadOutcome::WantWrite;
+                                                    }
+                                                }
+                                            } else if let Some(cl) = cl_opt {
+                                                if cl > SMALL_BODY_MAX {
+                                                    send_error_with_headers(
+                                                        conn,
+                                                        413,
+                                                        "Payload Too Large",
+                                                        true,
+                                                        &[],
+                                                    );
+                                                    return ReadOutcome::WantWrite;
+                                                }
+
+                                                let have = conn.in_buf.len().saturating_sub(k);
+                                                if have < cl {
+                                                    conn.current_req = Some(req);
+                                                    continue;
+                                                }
+
+                                                let body_buf = conn.in_buf[k..k + cl].to_vec();
+                                                conn.in_buf.drain(..k + cl);
+
+                                                handle_request(
+                                                    conn,
+                                                    &req.method,
+                                                    &req.target,
+                                                    &req.version,
+                                                    &req.headers,
+                                                    Some(&body_buf),
+                                                );
+
+                                                conn.headers_end = None;
+
+                                                if was_empty && !conn.out_buf.is_empty() {
+                                                    return ReadOutcome::WantWrite;
+                                                }
+                                            } else {
+                                                // Neither TE nor CL
                                                 send_error_with_headers(
                                                     conn,
                                                     411,
@@ -123,55 +285,23 @@ pub(crate) fn read_all(conn: &mut Conn) -> ReadOutcome {
                                                     &[],
                                                 );
                                                 return ReadOutcome::WantWrite;
-                                            };
+                                            }
+                                        } else {
+                                            // Non-POST: just drain headers and dispatch
+                                            conn.in_buf.drain(..k);
+                                            handle_request(
+                                                conn,
+                                                &req.method,
+                                                &req.target,
+                                                &req.version,
+                                                &req.headers,
+                                                None,
+                                            );
+                                            conn.headers_end = None;
 
-                                            // 413 if over our small-body path
-                                            if cl > SMALL_BODY_MAX {
-                                                send_error_with_headers(
-                                                    conn,
-                                                    413,
-                                                    "Payload Too Large",
-                                                    true,
-                                                    &[],
-                                                );
+                                            if was_empty && !conn.out_buf.is_empty() {
                                                 return ReadOutcome::WantWrite;
                                             }
-
-                                            // Do we already have the full body in in_buf?
-                                            let have = conn.in_buf.len().saturating_sub(k);
-                                            if have < cl {
-                                                // Not yet — keep reading; restore req and continue
-                                                conn.current_req = Some(req);
-                                                continue;
-                                            }
-
-                                            // Body complete: copy into owned Vec to avoid &mut/& borrow issues
-                                            body_buf = Some(conn.in_buf[k..k + cl].to_vec());
-
-                                            // Drain exactly headers + body (supporting future pipelining)
-                                            conn.in_buf.drain(..k + cl);
-                                        } else {
-                                            // No body to wait for; just drain headers
-                                            conn.in_buf.drain(..k);
-                                        }
-
-                                        // Call the handler now that we have everything needed
-                                        let body_opt = body_buf.as_deref();
-                                        handle_request(
-                                            conn,
-                                            &req.method,
-                                            &req.target,
-                                            &req.version,
-                                            &req.headers,
-                                            body_opt,
-                                        );
-
-                                        // Reset for next request on this connection
-                                        conn.headers_end = None;
-
-                                        // Flip to EPOLLOUT if we queued bytes
-                                        if was_empty && !conn.out_buf.is_empty() {
-                                            return ReadOutcome::WantWrite;
                                         }
                                     }
                                 }
@@ -197,58 +327,82 @@ pub(crate) fn read_all(conn: &mut Conn) -> ReadOutcome {
                     let req = conn.current_req.take().unwrap();
 
                     if req.method.eq_ignore_ascii_case("POST") {
-                        // Require Content-Length for now (chunked support coming later)
+                        let te_is_chunked = req.headers.iter().any(|(h, v)| {
+                            h.eq_ignore_ascii_case("transfer-encoding")
+                                && v.to_ascii_lowercase().contains("chunked")
+                        });
                         let cl_opt = req
                             .headers
                             .iter()
                             .find(|(h, _)| h.eq_ignore_ascii_case("content-length"))
                             .and_then(|(_, v)| v.parse::<usize>().ok());
 
-                        // 411 if missing
-                        let Some(cl) = cl_opt else {
-                            send_error_with_headers(conn, 411, "Length Required", true, &[]);
-                            return ReadOutcome::WantWrite;
-                        };
-
-                        // 413 if too large for small-body path
-                        if cl > SMALL_BODY_MAX {
-                            send_error_with_headers(conn, 413, "Payload Too Large", true, &[]);
+                        if te_is_chunked && cl_opt.is_some() {
+                            send_error_with_headers(conn, 400, "Bad Request", true, &[]);
                             return ReadOutcome::WantWrite;
                         }
 
-                        // Do we have the full body now?
-                        let have = conn.in_buf.len().saturating_sub(k);
-                        if have < cl {
-                            // Still not complete: keep waiting
-                            conn.current_req = Some(req);
-                            // keep reading this socket
-                        } else {
-                            // Body complete: copy to owned Vec to avoid &mut/& borrow issues
-                            let body_vec = conn.in_buf[k..k + cl].to_vec();
-
-                            // Drain exactly headers+body (keeps any pipelined bytes for next request)
-                            conn.in_buf.drain(..k + cl);
-
-                            // Dispatch
-                            handle_request(
-                                conn,
-                                &req.method,
-                                &req.target,
-                                &req.version,
-                                &req.headers,
-                                Some(&body_vec),
-                            );
-
-                            // Reset parser state
-                            conn.headers_end = None;
-
-                            // If we queued bytes, flip to EPOLLOUT now
-                            if was_empty && !conn.out_buf.is_empty() {
+                        if te_is_chunked {
+                            match parse_chunked_body(&conn.in_buf, k, SMALL_BODY_MAX) {
+                                Ok(Some((body, consumed))) => {
+                                    conn.in_buf.drain(..consumed);
+                                    handle_request(
+                                        conn,
+                                        &req.method,
+                                        &req.target,
+                                        &req.version,
+                                        &req.headers,
+                                        Some(&body),
+                                    );
+                                    conn.headers_end = None;
+                                    if was_empty && !conn.out_buf.is_empty() {
+                                        return ReadOutcome::WantWrite;
+                                    }
+                                }
+                                Ok(None) => {
+                                    // Need more data; put req back
+                                    conn.current_req = Some(req);
+                                    // keep reading this socket
+                                }
+                                Err(msg) => {
+                                    let (code, reason) = if msg == "body too large" {
+                                        (413, "Payload Too Large")
+                                    } else {
+                                        (400, "Bad Request")
+                                    };
+                                    send_error_with_headers(conn, code, reason, true, &[]);
+                                    return ReadOutcome::WantWrite;
+                                }
+                            }
+                        } else if let Some(cl) = cl_opt {
+                            if cl > SMALL_BODY_MAX {
+                                send_error_with_headers(conn, 413, "Payload Too Large", true, &[]);
                                 return ReadOutcome::WantWrite;
                             }
+                            let have = conn.in_buf.len().saturating_sub(k);
+                            if have < cl {
+                                conn.current_req = Some(req);
+                            } else {
+                                let body_vec = conn.in_buf[k..k + cl].to_vec();
+                                conn.in_buf.drain(..k + cl);
+                                handle_request(
+                                    conn,
+                                    &req.method,
+                                    &req.target,
+                                    &req.version,
+                                    &req.headers,
+                                    Some(&body_vec),
+                                );
+                                conn.headers_end = None;
+                                if was_empty && !conn.out_buf.is_empty() {
+                                    return ReadOutcome::WantWrite;
+                                }
+                            }
+                        } else {
+                            send_error_with_headers(conn, 411, "Length Required", true, &[]);
+                            return ReadOutcome::WantWrite;
                         }
                     } else {
-                        // Non-POST here is unlikely, but be defensive: drain headers and handle.
                         conn.in_buf.drain(..k);
                         handle_request(
                             conn,
