@@ -3,25 +3,34 @@
 use crate::net::conn::{Conn, ConnState};
 use crate::net::epoll::{zeroed_events, Epoll, ERR, HUP, IN, OUT, RDHUP};
 use crate::net::listener::bind_nonblocking;
-use crate::net::reactor::constants::{MAX_OUTBUF, OUTBUF_RESUME};
 
 use super::{
     accept_all, drop_conn, read_all, sweep_timeouts, write_all, ReadOutcome, WriteOutcome,
 };
-use crate::net::reactor::metrics::print_metrics_tick;
+use crate::net::reactor::constants::{MAX_OUTBUF, OUTBUF_RESUME};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::env;
 use std::io::Result;
+use std::net::TcpListener;
 use std::os::fd::{AsRawFd, RawFd};
 use std::time::Instant;
 
+/// Parse ports from env var `PORTS` ("8080,8081") or default to vec![8080].
+fn parse_ports_from_env() -> Vec<u16> {
+    let raw = env::var("PORTS").unwrap_or_else(|_| "8080".to_string());
+    raw.split(',')
+        .filter_map(|s| s.trim().parse::<u16>().ok())
+        .collect::<Vec<_>>()
+}
+
+/// Pause reads for a given fd (stay subscribed to OUT to flush & RDHUP to catch peer close).
 fn pause_reads(ep: &Epoll, fd: RawFd) {
-    // When pausing reads, stay subscribed to OUT (to flush) and RDHUP (peer close)
     let _ = ep.modify(fd, OUT | RDHUP);
 }
 
+/// Resume reads for a given fd. If still writing, keep OUT; otherwise only IN.
 fn resume_reads(ep: &Epoll, fd: RawFd, also_out: bool) {
-    // If we're still writing, keep OUT; otherwise only IN|RDHUP
     let mask = if also_out {
         IN | OUT | RDHUP
     } else {
@@ -31,21 +40,39 @@ fn resume_reads(ep: &Epoll, fd: RawFd, also_out: bool) {
 }
 
 pub fn run() -> Result<()> {
-    // 1) listener
-    let listener = bind_nonblocking(("127.0.0.1", 8080))?;
-    println!("listening on {}", listener.local_addr()?);
+    // 0) config: which ports?
+    let ports = parse_ports_from_env();
+    if ports.is_empty() {
+        eprintln!("No valid ports in PORTS env; nothing to listen on.");
+        return Ok(());
+    }
+
+    // 1) listeners (multi)
+    let mut listeners: Vec<TcpListener> = Vec::with_capacity(ports.len());
+    for port in ports {
+        let l = bind_nonblocking(("127.0.0.1", port))?;
+        println!("listening on {}:{}", "127.0.0.1", port);
+        listeners.push(l);
+    }
 
     // 2) epoll
     let ep = Epoll::new()?;
-    ep.add(listener.as_raw_fd(), IN)?;
+    // track which fds are listener fds
+    let mut listener_fds: HashSet<RawFd> = HashSet::new();
+    for l in &listeners {
+        let fd = l.as_raw_fd();
+        ep.add(fd, IN)?;
+        listener_fds.insert(fd);
+    }
 
     // 3) fd -> Conn
     let mut conns: HashMap<RawFd, Conn> = HashMap::new();
 
     // 4) event buffer
-    const MAX_EVENTS: usize = 128;
+    const MAX_EVENTS: usize = 256;
     let mut events = zeroed_events(MAX_EVENTS);
-    let mut last_dump = Instant::now();
+    let _last_dump = Instant::now();
+
     // 5) loop
     loop {
         let n = ep.wait(&mut events, 250)?;
@@ -54,9 +81,13 @@ pub fn run() -> Result<()> {
             let fd = ev.u64 as RawFd;
             let evbits = ev.events;
 
-            // listener ready → accept as many as queued
-            if fd == listener.as_raw_fd() {
-                accept_all(&listener, &ep, &mut conns)?;
+            // If this is a listener fd, accept as many as queued
+            if listener_fds.contains(&fd) {
+                // find which TcpListener this fd belongs to
+                // (small vec, linear scan is fine; could map fd->index if desired)
+                if let Some(listener) = listeners.iter().find(|l| l.as_raw_fd() == fd) {
+                    accept_all(listener, &ep, &mut conns)?;
+                }
                 continue;
             }
 
@@ -75,9 +106,7 @@ pub fn run() -> Result<()> {
                     .map(|c| matches!(c.state, ConnState::Writing))
                     .unwrap_or(false);
 
-                if is_writing {
-                    // do nothing; we'll flush via OUT
-                } else {
+                if !is_writing {
                     // Read, and know if we just created data to send
                     let outcome = if let Some(conn) = conns.get_mut(&fd) {
                         read_all(conn)
@@ -102,11 +131,12 @@ pub fn run() -> Result<()> {
                         }
                         ReadOutcome::Continue => { /* stay as-is */ }
                     }
-                    // Back-pressure: if out_buf is too large, pause reads for this fd
-                    if let Some(c) = conns.get(&fd) {
-                        if c.out_buf.len() >= MAX_OUTBUF {
-                            pause_reads(&ep, fd);
-                        }
+                }
+
+                // Back-pressure: if out_buf is too large, pause reads for this fd
+                if let Some(c) = conns.get(&fd) {
+                    if c.out_buf.len() >= MAX_OUTBUF {
+                        pause_reads(&ep, fd);
                     }
                 }
             }
@@ -133,10 +163,10 @@ pub fn run() -> Result<()> {
                         drop_conn(&ep, &mut conns, fd);
                     }
                 }
+
                 // If out_buf shrank below resume watermark, resume reads
                 if let Some(c) = conns.get(&fd) {
                     if c.out_buf.len() < OUTBUF_RESUME {
-                        // If still writing, keep OUT subscribed; otherwise only IN
                         let still_writing =
                             matches!(c.state, ConnState::Writing) && !c.out_buf.is_empty();
                         resume_reads(&ep, fd, still_writing);
@@ -144,7 +174,9 @@ pub fn run() -> Result<()> {
                 }
             }
         }
+
+        // timeouts & housekeeping
         sweep_timeouts(&ep, &mut conns);
-        // print_metrics_tick(&mut last_dump);
+        // metrics printing intentionally disabled/no-op here
     }
 }

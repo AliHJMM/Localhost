@@ -47,9 +47,9 @@
 
 ## Phase F — Multi-Listener / Multi-Port
 
-- [ ] **Support multiple listeners** in one epoll loop
-- [ ] **Env or config driven ports** (e.g. `PORTS=8080,8081`)
-- [ ] **Map event fd → listener** (accept on correct socket)
+- [✅] **Support multiple listeners** in one epoll loop
+- [✅] **Env or config driven ports** (e.g. `PORTS=8080,8081`)
+- [✅] **Map event fd → listener** (accept on correct socket)
 
 ---
 
