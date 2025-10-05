@@ -2,7 +2,7 @@
 
 use crate::net::conn;
 use crate::net::conn::Conn;
-use crate::net::reactor::constants::{MAX_INBUF, SMALL_BODY_MAX};
+use crate::net::reactor::constants::{MAX_HEADER_BYTES, MAX_INBUF, SMALL_BODY_MAX};
 use crate::net::reactor::handler::handle_request;
 use crate::net::reactor::http::{find_headers_end, parse_request};
 use crate::net::reactor::metrics::add_in;
@@ -117,6 +117,16 @@ pub(crate) fn read_all(conn: &mut Conn) -> ReadOutcome {
                 // Copy data from tmp to in_buf ~~and out_buf~~
                 conn.in_buf.extend_from_slice(&tmp[..nread]);
                 add_in(nread);
+
+                if conn.headers_end.is_none() && conn.in_buf.len() > MAX_HEADER_BYTES {
+                    eprintln!(
+                        "fd={} exceeded MAX_HEADER_BYTES ({} bytes) — 400 Bad Request",
+                        conn.stream.as_raw_fd(),
+                        MAX_HEADER_BYTES
+                    );
+                    send_error_with_headers(conn, 400, "Bad Request", true, &[]);
+                    return ReadOutcome::WantWrite;
+                }
 
                 // Update last_activity time
                 conn.touch();

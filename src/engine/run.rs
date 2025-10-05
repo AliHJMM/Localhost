@@ -3,6 +3,7 @@
 use crate::net::conn::{Conn, ConnState};
 use crate::net::epoll::{zeroed_events, Epoll, ERR, HUP, IN, OUT, RDHUP};
 use crate::net::listener::bind_nonblocking;
+use crate::net::reactor::constants::{MAX_OUTBUF, OUTBUF_RESUME};
 
 use super::{
     accept_all, drop_conn, read_all, sweep_timeouts, write_all, ReadOutcome, WriteOutcome,
@@ -13,6 +14,21 @@ use std::collections::HashMap;
 use std::io::Result;
 use std::os::fd::{AsRawFd, RawFd};
 use std::time::Instant;
+
+fn pause_reads(ep: &Epoll, fd: RawFd) {
+    // When pausing reads, stay subscribed to OUT (to flush) and RDHUP (peer close)
+    let _ = ep.modify(fd, OUT | RDHUP);
+}
+
+fn resume_reads(ep: &Epoll, fd: RawFd, also_out: bool) {
+    // If we're still writing, keep OUT; otherwise only IN|RDHUP
+    let mask = if also_out {
+        IN | OUT | RDHUP
+    } else {
+        IN | RDHUP
+    };
+    let _ = ep.modify(fd, mask);
+}
 
 pub fn run() -> Result<()> {
     // 1) listener
@@ -86,6 +102,12 @@ pub fn run() -> Result<()> {
                         }
                         ReadOutcome::Continue => { /* stay as-is */ }
                     }
+                    // Back-pressure: if out_buf is too large, pause reads for this fd
+                    if let Some(c) = conns.get(&fd) {
+                        if c.out_buf.len() >= MAX_OUTBUF {
+                            pause_reads(&ep, fd);
+                        }
+                    }
                 }
             }
 
@@ -109,6 +131,15 @@ pub fn run() -> Result<()> {
                     }
                     WriteOutcome::Close => {
                         drop_conn(&ep, &mut conns, fd);
+                    }
+                }
+                // If out_buf shrank below resume watermark, resume reads
+                if let Some(c) = conns.get(&fd) {
+                    if c.out_buf.len() < OUTBUF_RESUME {
+                        // If still writing, keep OUT subscribed; otherwise only IN
+                        let still_writing =
+                            matches!(c.state, ConnState::Writing) && !c.out_buf.is_empty();
+                        resume_reads(&ep, fd, still_writing);
                     }
                 }
             }

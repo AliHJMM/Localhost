@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use crate::net::conn::Conn;
-use crate::net::reactor::constants::ERROR_DIR;
+use crate::net::reactor::constants::{ERROR_DIR, MAX_OUTBUF};
 use crate::net::reactor::metrics::{inc_req, inc_status};
 
 use chrono::{DateTime, Utc};
@@ -48,6 +48,33 @@ pub fn enqueue_response(conn: &mut Conn, status: &str, headers: &[(&str, String)
         head.push_str("Connection: keep-alive\r\n");
     }
     head.push_str("\r\n");
+
+    // Back-pressure: refuse to enqueue responses that would overflow out_buf
+    let projected = conn.out_buf.len() + head.len() + body.len();
+    if projected > MAX_OUTBUF {
+        // Replace with a tiny 503 and close
+        let tiny = b"<!doctype html><title>503 Service Unavailable</title>\
+                 <h1>503 Service Unavailable</h1><p>Server busy.</p>";
+        let mut minimal = String::new();
+        minimal.push_str("HTTP/1.1 503 Service Unavailable\r\n");
+        minimal.push_str(&format!(
+            "Date: {}\r\n",
+            now.format("%a, %d %b %Y %H:%M:%S GMT")
+        ));
+        minimal.push_str("Server: localhost-rs/0.1\r\n");
+        minimal.push_str(&format!("Content-Length: {}\r\n", tiny.len()));
+        minimal.push_str("Content-Type: text/html; charset=utf-8\r\n");
+        minimal.push_str("Connection: close\r\n\r\n");
+        conn.out_buf.extend_from_slice(minimal.as_bytes());
+        conn.out_buf.extend_from_slice(tiny);
+        conn.want_close = true;
+        println!(
+            "fd={} -> 503 Service Unavailable (back-pressure, queued {} bytes)",
+            conn.stream.as_raw_fd(),
+            minimal.len() + tiny.len()
+        );
+        return;
+    }
 
     conn.out_buf.extend_from_slice(head.as_bytes());
     conn.out_buf.extend_from_slice(body);

@@ -41,7 +41,7 @@
 
 - [✅] **Small body handling (POST)**
 - [✅] **Chunked transfer decoding** (TE: chunked → decode to buffer/file)
-- [ ] **Back-pressure guard** (cap in/out buffers; drop/slow-loris protection)
+- [✅] **Back-pressure guard** (cap in/out buffers; drop/slow-loris protection)
 
 ---
 
