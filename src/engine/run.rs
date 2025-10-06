@@ -34,6 +34,7 @@ fn resume_reads(ep: &Epoll, fd: RawFd, also_out: bool) {
 pub fn run() -> Result<()> {
     // 0) config (host/ports from env or localhost.toml)
     let cfg = config::load()?;
+    crate::config::set_global(cfg.clone());
     if cfg.ports.is_empty() {
         eprintln!("No valid ports to listen on.");
         return Ok(());

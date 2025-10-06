@@ -2,7 +2,7 @@
 
 use crate::net::conn;
 use crate::net::conn::Conn;
-use crate::net::reactor::constants::{MAX_HEADER_BYTES, MAX_INBUF, SMALL_BODY_MAX};
+use crate::net::reactor::constants::MAX_HEADER_BYTES;
 use crate::net::reactor::handler::handle_request;
 use crate::net::reactor::http::{find_headers_end, parse_request};
 use crate::net::reactor::metrics::add_in;
@@ -85,6 +85,7 @@ fn parse_chunked_body(
 }
 
 pub(crate) fn read_all(conn: &mut Conn) -> ReadOutcome {
+    let limit = crate::config::get().client_max_body_size;
     // Temp Array with Zeroed Data, Here Kernel writes data read from socket
     // We then copy it to in_buf and output to out_buf
     let mut tmp = [0u8; 4096];
@@ -100,13 +101,12 @@ pub(crate) fn read_all(conn: &mut Conn) -> ReadOutcome {
             // nread = Number of bytes kernel wrote to tmp
             Ok(nread) => {
                 // If exceeding MAX_INBUF → 413 and close
-                if conn.in_buf.len() + nread > MAX_INBUF {
+                if conn.in_buf.len() + nread > limit {
                     eprintln!(
-                        "fd={} exceeded MAX_INBUF ({} bytes) — 413 Payload Too Large",
+                        "fd={} exceeded body limit ({} bytes) — 413 Payload Too Large",
                         conn.stream.as_raw_fd(),
-                        MAX_INBUF
+                        limit
                     );
-                    // best-effort 413; always close afterwards
                     send_error_with_headers(conn, 413, "Payload Too Large", true, &[]);
                     return ReadOutcome::WantWrite;
                 }
@@ -204,11 +204,7 @@ pub(crate) fn read_all(conn: &mut Conn) -> ReadOutcome {
                                             }
 
                                             if te_is_chunked {
-                                                match parse_chunked_body(
-                                                    &conn.in_buf,
-                                                    k,
-                                                    SMALL_BODY_MAX,
-                                                ) {
+                                                match parse_chunked_body(&conn.in_buf, k, limit) {
                                                     Ok(Some((body, consumed))) => {
                                                         // Drain exactly headers + chunked body (including trailers)
                                                         conn.in_buf.drain(..consumed);
@@ -251,7 +247,7 @@ pub(crate) fn read_all(conn: &mut Conn) -> ReadOutcome {
                                                     }
                                                 }
                                             } else if let Some(cl) = cl_opt {
-                                                if cl > SMALL_BODY_MAX {
+                                                if cl > limit {
                                                     send_error_with_headers(
                                                         conn,
                                                         413,
@@ -353,7 +349,7 @@ pub(crate) fn read_all(conn: &mut Conn) -> ReadOutcome {
                         }
 
                         if te_is_chunked {
-                            match parse_chunked_body(&conn.in_buf, k, SMALL_BODY_MAX) {
+                            match parse_chunked_body(&conn.in_buf, k, limit) {
                                 Ok(Some((body, consumed))) => {
                                     conn.in_buf.drain(..consumed);
                                     handle_request(
@@ -385,7 +381,7 @@ pub(crate) fn read_all(conn: &mut Conn) -> ReadOutcome {
                                 }
                             }
                         } else if let Some(cl) = cl_opt {
-                            if cl > SMALL_BODY_MAX {
+                            if cl > limit {
                                 send_error_with_headers(conn, 413, "Payload Too Large", true, &[]);
                                 return ReadOutcome::WantWrite;
                             }

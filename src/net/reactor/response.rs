@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use crate::net::conn::Conn;
-use crate::net::reactor::constants::{ERROR_DIR, MAX_OUTBUF};
+use crate::net::reactor::constants::MAX_OUTBUF;
 use crate::net::reactor::metrics::{inc_req, inc_status};
 
 use chrono::{DateTime, Utc};
@@ -88,7 +88,7 @@ pub fn enqueue_response(conn: &mut Conn, status: &str, headers: &[(&str, String)
 }
 
 fn load_error_body(code: u16, reason: &str) -> Vec<u8> {
-    let mut p = std::path::PathBuf::from(ERROR_DIR);
+    let mut p = std::path::PathBuf::from(&crate::config::get().error_pages);
     p.push(format!("{code}.html"));
     match fs::read(&p) {
         Ok(bytes) => bytes,

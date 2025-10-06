@@ -5,14 +5,26 @@ use std::env;
 use std::fs;
 use std::io::{Error, ErrorKind, Result};
 
-/// The minimal effective config we use *now* (more fields can be added later).
+use once_cell::sync::OnceCell;
+
+static CFG: OnceCell<EffectiveConfig> = OnceCell::new();
+
+pub fn set_global(c: EffectiveConfig) {
+    let _ = CFG.set(c);
+}
+pub fn get() -> &'static EffectiveConfig {
+    CFG.get().expect("config not set")
+}
+
 #[derive(Debug, Clone)]
 pub struct EffectiveConfig {
     pub host: String,
     pub ports: Vec<u16>,
+    pub server_name: String,
+    pub error_pages: String,
+    pub client_max_body_size: usize,
 }
 
-/// Full TOML model (forward-compatible).
 #[derive(Debug, Deserialize)]
 struct FileConfig {
     #[serde(default)]
@@ -25,10 +37,25 @@ struct Server {
     host: String,
     #[serde(default)]
     ports: Option<Vec<u16>>,
+    #[serde(default = "default_server_name")]
+    server_name: String,
+    #[serde(default = "default_error_pages")]
+    error_pages: String,
+    #[serde(default = "default_client_max_body_size")]
+    client_max_body_size: usize,
 }
 
 fn default_host() -> String {
-    "127.0.0.1".to_string()
+    "127.0.0.1".into()
+}
+fn default_server_name() -> String {
+    "localhost".into()
+}
+fn default_error_pages() -> String {
+    "www/errors".into()
+}
+fn default_client_max_body_size() -> usize {
+    64 * 1024
 }
 
 fn parse_ports_from_env() -> Option<Vec<u16>> {
@@ -45,7 +72,6 @@ fn parse_ports_from_env() -> Option<Vec<u16>> {
 }
 
 fn read_toml_bytes() -> Option<Vec<u8>> {
-    // Look for ./localhost.toml or ./config/localhost.toml
     for path in ["localhost.toml", "config/localhost.toml"] {
         if let Ok(bytes) = fs::read(path) {
             return Some(bytes);
@@ -54,20 +80,23 @@ fn read_toml_bytes() -> Option<Vec<u8>> {
     None
 }
 
-/// Load configuration with precedence:
+/// Precedence:
 /// 1) ENV `PORTS`
-/// 2) TOML file `localhost.toml` (or `config/localhost.toml`)
-/// 3) Default host=127.0.0.1, ports=[8080]
+/// 2) TOML file
+/// 3) Defaults
 pub fn load() -> Result<EffectiveConfig> {
-    // 1) Explicit env wins for ports
+    // 1) ENV wins for ports (other fields = defaults)
     if let Some(ports) = parse_ports_from_env() {
         return Ok(EffectiveConfig {
             host: default_host(),
             ports,
+            server_name: default_server_name(),
+            error_pages: default_error_pages(),
+            client_max_body_size: default_client_max_body_size(),
         });
     }
 
-    // 2) Try TOML
+    // 2) TOML
     if let Some(bytes) = read_toml_bytes() {
         let text = String::from_utf8(bytes)
             .map_err(|_| Error::new(ErrorKind::InvalidData, "config file not valid UTF-8"))?;
@@ -93,12 +122,19 @@ pub fn load() -> Result<EffectiveConfig> {
                     srv.host
                 },
                 ports,
+                server_name: srv.server_name,
+                error_pages: srv.error_pages,
+                client_max_body_size: srv.client_max_body_size,
             });
         }
-        // TOML present but missing [server] → use defaults
+
+        // TOML present but missing [server]
         return Ok(EffectiveConfig {
             host: default_host(),
             ports: vec![8080],
+            server_name: default_server_name(),
+            error_pages: default_error_pages(),
+            client_max_body_size: default_client_max_body_size(),
         });
     }
 
@@ -106,5 +142,8 @@ pub fn load() -> Result<EffectiveConfig> {
     Ok(EffectiveConfig {
         host: default_host(),
         ports: vec![8080],
+        server_name: default_server_name(),
+        error_pages: default_error_pages(),
+        client_max_body_size: default_client_max_body_size(),
     })
 }
