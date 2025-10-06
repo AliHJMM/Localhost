@@ -85,7 +85,13 @@ fn parse_chunked_body(
 }
 
 pub(crate) fn read_all(conn: &mut Conn) -> ReadOutcome {
-    let limit = crate::config::get().client_max_body_size;
+    let (lh, lp) = match conn.stream.local_addr() {
+        Ok(sa) => (sa.ip().to_string(), sa.port()),
+        Err(_) => ("127.0.0.1".to_string(), 0),
+    };
+    // Before we see Host:, use the listener’s default server
+    let mut limit = crate::config::select_server(&lh, lp, "").client_max_body_size;
+
     // Temp Array with Zeroed Data, Here Kernel writes data read from socket
     // We then copy it to in_buf and output to out_buf
     let mut tmp = [0u8; 4096];
@@ -159,6 +165,19 @@ pub(crate) fn read_all(conn: &mut Conn) -> ReadOutcome {
                                         version,
                                         headers,
                                     });
+
+                                    // NEW: once we have Host:, use the matched vhost’s body limit
+                                    if let Some(req) = &conn.current_req {
+                                        let host_hdr = req
+                                            .headers
+                                            .iter()
+                                            .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+                                            .map(|(_, v)| v.as_str())
+                                            .unwrap_or("");
+                                        limit = crate::config::select_server(&lh, lp, host_hdr)
+                                            .client_max_body_size;
+                                    }
+
                                     if let Some(req) = &conn.current_req {
                                         println!(
                                             "fd={} parsed request: {} {} {} ({} headers)",
@@ -170,7 +189,6 @@ pub(crate) fn read_all(conn: &mut Conn) -> ReadOutcome {
                                         );
                                     }
 
-                                    // ------- enqueue fixed 200 OK response -------
                                     // ------- dispatch (wait for body if POST with Content-Length) -------
                                     if let Some(req) = conn.current_req.take() {
                                         let k = conn.headers_end.expect("headers_end set");
@@ -331,6 +349,13 @@ pub(crate) fn read_all(conn: &mut Conn) -> ReadOutcome {
                         .headers_end
                         .expect("headers_end present with current_req");
                     let req = conn.current_req.take().unwrap();
+                    let host_hdr = req
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+                        .map(|(_, v)| v.as_str())
+                        .unwrap_or("");
+                    limit = crate::config::select_server(&lh, lp, host_hdr).client_max_body_size;
 
                     if req.method.eq_ignore_ascii_case("POST") {
                         let te_is_chunked = req.headers.iter().any(|(h, v)| {

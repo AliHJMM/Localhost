@@ -34,17 +34,19 @@ fn resume_reads(ep: &Epoll, fd: RawFd, also_out: bool) {
 pub fn run() -> Result<()> {
     // 0) config (host/ports from env or localhost.toml)
     let cfg = config::load()?;
-    crate::config::set_global(cfg.clone());
-    if cfg.ports.is_empty() {
-        eprintln!("No valid ports to listen on.");
+    crate::config::set_global(cfg);
+
+    // 1) listeners (multi)
+    let listeners_cfg = crate::config::listeners().to_vec();
+    if listeners_cfg.is_empty() {
+        eprintln!("No valid listeners configured.");
         return Ok(());
     }
 
-    // 1) listeners (multi)
-    let mut listeners: Vec<TcpListener> = Vec::with_capacity(cfg.ports.len());
-    for port in cfg.ports {
-        let l = bind_nonblocking((&cfg.host, port))?;
-        println!("listening on {}:{}", &cfg.host, port);
+    let mut listeners: Vec<TcpListener> = Vec::with_capacity(listeners_cfg.len());
+    for lcfg in &listeners_cfg {
+        let l = bind_nonblocking((&lcfg.host, lcfg.port))?;
+        println!("listening on {}:{}", &lcfg.host, lcfg.port);
         listeners.push(l);
     }
 

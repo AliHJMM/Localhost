@@ -87,19 +87,20 @@ pub fn enqueue_response(conn: &mut Conn, status: &str, headers: &[(&str, String)
     );
 }
 
-fn load_error_body(code: u16, reason: &str) -> Vec<u8> {
-    let mut p = std::path::PathBuf::from(&crate::config::get().error_pages);
+fn load_error_body(conn: &Conn, code: u16, reason: &str) -> Vec<u8> {
+    let (lh, lp) = match conn.stream.local_addr() {
+        Ok(sa) => (sa.ip().to_string(), sa.port()),
+        Err(_) => ("127.0.0.1".to_string(), 0),
+    };
+    let base = crate::config::error_pages_for(&lh, lp);
+    let mut p = std::path::PathBuf::from(base);
     p.push(format!("{code}.html"));
     match fs::read(&p) {
         Ok(bytes) => bytes,
         Err(_) => format!(
-            "<!doctype html>\
-             <title>{} {}</title>\
-             <h1>{} {}</h1>\
-             <p>The server returned an error.</p>\n",
-            code, reason, code, reason
-        )
-        .into_bytes(),
+            "<!doctype html><title>{0} {1}</title><h1>{0} {1}</h1><p>The server returned an error.</p>\n",
+            code, reason
+        ).into_bytes(),
     }
 }
 
@@ -116,7 +117,7 @@ pub fn send_error_with_headers(
     if want_close {
         hdrs.push(("Connection", "close".into()));
     }
-    let body = load_error_body(code, reason);
+    let body = load_error_body(conn, code, reason);
     enqueue_response(conn, &format!("{code} {reason}"), &hdrs, &body);
     if want_close {
         conn.want_close = true;

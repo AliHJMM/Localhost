@@ -62,19 +62,19 @@ pub fn handle_request(
     body: Option<&[u8]>,
 ) {
     let cfg = crate::config::get();
+    let (lh, lp) = match conn.stream.local_addr() {
+        Ok(sa) => (sa.ip().to_string(), sa.port()),
+        Err(_) => ("127.0.0.1".to_string(), 0),
+    };
     let req_host = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("host"))
         .map(|(_, v)| v.as_str())
         .unwrap_or("");
-    if !crate::config::host_matches_server_name(req_host) {
-        println!(
-            "host mismatch: got Host: {req_host}, serving default `{}`",
-            cfg.server_name
-        );
-        // keep using `cfg` (the default server)
-    }
-    let route = pick_route(&cfg.routes, target);
+
+    // pick vhost, then a route by longest prefix
+    let srv = crate::config::select_server(&lh, lp, req_host);
+    let route = pick_route(&srv.routes, target);
 
     // client-initiated close?
     let want_close = headers

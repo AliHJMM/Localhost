@@ -2,19 +2,32 @@
 
 use once_cell::sync::OnceCell;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Result};
 use std::{env, fs};
 
 // ===================== Public Effective Config =====================
 
 #[derive(Debug, Clone)]
-pub struct EffectiveConfig {
+pub struct Listener {
     pub host: String,
-    pub ports: Vec<u16>,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct EffectiveServer {
     pub server_name: String,
     pub error_pages: String,
     pub client_max_body_size: usize,
     pub routes: Vec<EffectiveRoute>,
+}
+
+// Replaces the old single-server EffectiveConfig
+#[derive(Debug, Clone)]
+pub struct EffectiveConfig {
+    pub listeners: Vec<Listener>,
+    // key = (host, port) → Vec<EffectiveServer> (order matters; first is default)
+    pub vhosts: HashMap<(String, u16), Vec<EffectiveServer>>,
 }
 
 #[derive(Debug, Clone)]
@@ -39,9 +52,11 @@ pub struct Redirect {
 #[derive(Debug, Deserialize)]
 struct FileConfig {
     #[serde(default)]
-    server: Option<Server>,
+    server: Option<Server>, // single-server shorthand
     #[serde(default)]
-    routes: Vec<FileRoute>,
+    servers: Vec<Server>, // multi-server vhosts (new)
+    #[serde(default)]
+    routes: Vec<FileRoute>, // legacy top-level routes (for single-server)
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,19 +135,63 @@ pub fn get() -> &'static EffectiveConfig {
     CFG.get().expect("config not set")
 }
 
-pub fn host_matches_server_name(host_hdr: &str) -> bool {
-    let host_only = host_hdr
+// ===================== IO helpers =====================
+
+pub fn listeners() -> &'static [Listener] {
+    &get().listeners
+}
+
+/// Pick a server for the socket's (local_host, local_port) using the Host header.
+/// If `server_name` doesn’t match, return the **first** server (default) for that listener.
+pub fn select_server(
+    local_host: &str,
+    local_port: u16,
+    host_hdr: &str,
+) -> &'static EffectiveServer {
+    let key = (local_host.to_string(), local_port);
+    let expected = host_hdr
         .split(':')
         .next()
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let expected = get().server_name.to_ascii_lowercase();
-    // empty Host already rejected earlier by parse_request(); if it slips through, treat as mismatch
-    !host_only.is_empty() && host_only == expected
+    let cfg = get();
+
+    if let Some(list) = cfg.vhosts.get(&key) {
+        if !expected.is_empty() {
+            if let Some(i) = list
+                .iter()
+                .position(|s| s.server_name.eq_ignore_ascii_case(&expected))
+            {
+                return &list[i];
+            }
+        }
+        return list.first().expect("server list not empty");
+    }
+
+    // If host key misses (e.g. bound on 0.0.0.0), try any with same port
+    if let Some((_, list)) = cfg.vhosts.iter().find(|((_, p), _)| *p == local_port) {
+        return list.first().unwrap();
+    }
+
+    // ultimate fallback
+    let (_, list) = cfg.vhosts.iter().next().expect("no servers configured");
+    list.first().unwrap()
 }
 
-// ===================== IO helpers =====================
+/// Error pages path of the **default** server for the listener
+pub fn error_pages_for(local_host: &str, local_port: u16) -> &'static str {
+    let cfg = get();
+    let key = (local_host.to_string(), local_port);
+    if let Some(list) = cfg.vhosts.get(&key) {
+        &list.first().unwrap().error_pages
+    } else if let Some((_, list)) = cfg.vhosts.iter().find(|((_, p), _)| *p == local_port) {
+        &list.first().unwrap().error_pages
+    } else {
+        let (_, list) = cfg.vhosts.iter().next().unwrap();
+        &list.first().unwrap().error_pages
+    }
+}
 
 fn parse_ports_from_env() -> Option<Vec<u16>> {
     if let Ok(raw) = env::var("PORTS") {
@@ -163,11 +222,18 @@ fn read_toml_bytes() -> Option<Vec<u8>> {
 /// 2) TOML file
 /// 3) Defaults
 pub fn load() -> Result<EffectiveConfig> {
-    // 1) ENV wins for ports (other fields = defaults, single catch-all route)
+    // 1) ENV PORTS → single listener, single default server
     if let Some(ports) = parse_ports_from_env() {
-        return Ok(EffectiveConfig {
-            host: default_host(),
-            ports,
+        let listeners: Vec<Listener> = ports
+            .iter()
+            .copied()
+            .map(|p| Listener {
+                host: default_host(),
+                port: p,
+            })
+            .collect();
+
+        let server = EffectiveServer {
             server_name: default_server_name(),
             error_pages: default_error_pages(),
             client_max_body_size: default_client_max_body_size(),
@@ -180,7 +246,16 @@ pub fn load() -> Result<EffectiveConfig> {
                 cgi_ext: None,
                 dir_listing: false,
             }],
-        });
+        };
+
+        let mut vhosts: HashMap<(String, u16), Vec<EffectiveServer>> = HashMap::new();
+        for l in &listeners {
+            vhosts
+                .entry((l.host.clone(), l.port))
+                .or_default()
+                .push(server.clone());
+        }
+        return Ok(EffectiveConfig { listeners, vhosts });
     }
 
     // 2) Try TOML
@@ -194,61 +269,92 @@ pub fn load() -> Result<EffectiveConfig> {
             )
         })?;
 
-        // server block
-        let (host, ports, server_name, error_pages, client_max_body_size) =
-            if let Some(srv) = fc.server {
-                let ports = srv.ports.unwrap_or_else(|| vec![8080]);
-                if ports.is_empty() {
-                    return Err(Error::new(
-                        ErrorKind::InvalidData,
-                        "server.ports must not be empty",
-                    ));
-                }
-                (
-                    if srv.host.trim().is_empty() {
-                        default_host()
-                    } else {
-                        srv.host
-                    },
-                    ports,
-                    srv.server_name,
-                    srv.error_pages,
-                    srv.client_max_body_size,
-                )
-            } else {
-                (
-                    default_host(),
-                    vec![8080],
-                    default_server_name(),
-                    default_error_pages(),
-                    default_client_max_body_size(),
-                )
-            };
+        let mut listeners: Vec<Listener> = Vec::new();
+        let mut vhosts: HashMap<(String, u16), Vec<EffectiveServer>> = HashMap::new();
 
-        // routes (convert + ensure at least one)
-        let mut routes: Vec<EffectiveRoute> = fc
-            .routes
-            .into_iter()
-            .map(|r| EffectiveRoute {
-                path_prefix: if r.path_prefix.is_empty() {
-                    "/".into()
+        // A) multi-vhost form: [[servers]]
+        if !fc.servers.is_empty() {
+            for srv in fc.servers {
+                let host = if srv.host.trim().is_empty() {
+                    default_host()
                 } else {
-                    r.path_prefix
-                },
-                root: r.root,
-                index: r.index,
-                methods: r.methods.into_iter().map(|m| m.to_uppercase()).collect(),
-                redirect: r.redirect.map(|x| Redirect {
-                    to: x.to,
-                    code: x.code,
-                }),
-                cgi_ext: r.cgi_ext,
-                dir_listing: r.dir_listing,
-            })
-            .collect();
+                    srv.host
+                };
+                let ports = srv.ports.unwrap_or_else(|| vec![8080]);
 
-        if routes.is_empty() {
-            routes.push(EffectiveRoute {
+                // Per-server routes: for now reuse top-level [[routes]] (your spec doesn’t require per-server routes yet)
+                let routes: Vec<EffectiveRoute> = if fc.routes.is_empty() {
+                    vec![EffectiveRoute {
+                        path_prefix: "/".into(),
+                        root: default_root(),
+                        index: default_index(),
+                        methods: default_methods(),
+                        redirect: None,
+                        cgi_ext: None,
+                        dir_listing: false,
+                    }]
+                } else {
+                    fc.routes
+                        .iter()
+                        .map(|r| EffectiveRoute {
+                            path_prefix: if r.path_prefix.is_empty() {
+                                "/".into()
+                            } else {
+                                r.path_prefix.clone()
+                            },
+                            root: r.root.clone(),
+                            index: r.index.clone(),
+                            methods: r.methods.iter().map(|m| m.to_uppercase()).collect(),
+                            redirect: r.redirect.as_ref().map(|x| Redirect {
+                                to: x.to.clone(),
+                                code: x.code,
+                            }),
+                            cgi_ext: r.cgi_ext.clone(),
+                            dir_listing: r.dir_listing,
+                        })
+                        .collect()
+                };
+
+                let es = EffectiveServer {
+                    server_name: srv.server_name,
+                    error_pages: srv.error_pages,
+                    client_max_body_size: srv.client_max_body_size,
+                    routes,
+                };
+
+                for p in ports {
+                    if !listeners.iter().any(|l| l.host == host && l.port == p) {
+                        listeners.push(Listener {
+                            host: host.clone(),
+                            port: p,
+                        });
+                    }
+                    vhosts
+                        .entry((host.clone(), p))
+                        .or_default()
+                        .push(es.clone()); // order preserves default
+                }
+            }
+            return Ok(EffectiveConfig { listeners, vhosts });
+        }
+
+        // B) single-server shorthand: [server] + top-level [[routes]]
+        let srv = fc.server.unwrap_or(Server {
+            host: default_host(),
+            ports: Some(vec![8080]),
+            server_name: default_server_name(),
+            error_pages: default_error_pages(),
+            client_max_body_size: default_client_max_body_size(),
+        });
+        let host = if srv.host.trim().is_empty() {
+            default_host()
+        } else {
+            srv.host
+        };
+        let ports = srv.ports.unwrap_or_else(|| vec![8080]);
+
+        let routes: Vec<EffectiveRoute> = if fc.routes.is_empty() {
+            vec![EffectiveRoute {
                 path_prefix: "/".into(),
                 root: default_root(),
                 index: default_index(),
@@ -256,34 +362,81 @@ pub fn load() -> Result<EffectiveConfig> {
                 redirect: None,
                 cgi_ext: None,
                 dir_listing: false,
-            });
-        }
+            }]
+        } else {
+            fc.routes
+                .into_iter()
+                .map(|r| EffectiveRoute {
+                    path_prefix: if r.path_prefix.is_empty() {
+                        "/".into()
+                    } else {
+                        r.path_prefix
+                    },
+                    root: r.root,
+                    index: r.index,
+                    methods: r.methods.into_iter().map(|m| m.to_uppercase()).collect(),
+                    redirect: r.redirect.map(|x| Redirect {
+                        to: x.to,
+                        code: x.code,
+                    }),
+                    cgi_ext: r.cgi_ext,
+                    dir_listing: r.dir_listing,
+                })
+                .collect()
+        };
 
-        return Ok(EffectiveConfig {
-            host,
-            ports,
-            server_name,
-            error_pages,
-            client_max_body_size,
+        let es = EffectiveServer {
+            server_name: srv.server_name,
+            error_pages: srv.error_pages,
+            client_max_body_size: srv.client_max_body_size,
             routes,
+        };
+
+        let mut listeners_vec = Vec::new();
+        let mut vhosts_map = HashMap::new();
+        for p in ports {
+            if !listeners_vec
+                .iter()
+                .any(|l: &Listener| l.host == host && l.port == p)
+            {
+                listeners_vec.push(Listener {
+                    host: host.clone(),
+                    port: p,
+                });
+            }
+            vhosts_map
+                .entry((host.clone(), p))
+                .or_default()
+                .push(es.clone());
+        }
+        return Ok(EffectiveConfig {
+            listeners: listeners_vec,
+            vhosts: vhosts_map,
         });
     }
 
     // 3) Defaults
-    Ok(EffectiveConfig {
+    let listeners = vec![Listener {
         host: default_host(),
-        ports: vec![8080],
-        server_name: default_server_name(),
-        error_pages: default_error_pages(),
-        client_max_body_size: default_client_max_body_size(),
-        routes: vec![EffectiveRoute {
-            path_prefix: "/".into(),
-            root: default_root(),
-            index: default_index(),
-            methods: default_methods(),
-            redirect: None,
-            cgi_ext: None,
-            dir_listing: false,
+        port: 8080,
+    }];
+    let mut vhosts = HashMap::new();
+    vhosts.insert(
+        (listeners[0].host.clone(), listeners[0].port),
+        vec![EffectiveServer {
+            server_name: default_server_name(),
+            error_pages: default_error_pages(),
+            client_max_body_size: default_client_max_body_size(),
+            routes: vec![EffectiveRoute {
+                path_prefix: "/".into(),
+                root: default_root(),
+                index: default_index(),
+                methods: default_methods(),
+                redirect: None,
+                cgi_ext: None,
+                dir_listing: false,
+            }],
         }],
-    })
+    );
+    Ok(EffectiveConfig { listeners, vhosts })
 }
