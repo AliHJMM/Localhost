@@ -216,6 +216,64 @@ pub fn handle_request(
             }
         }
 
+        "DELETE" => {
+            // Resolve the target under the route root
+            let (path, dirish) = match safe_join(&route.root, target) {
+                Some(x) => x,
+                None => {
+                    send_err(conn, 400, "Bad Request");
+                    return;
+                }
+            };
+
+            // Directories are not deletable here
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_file() && !dirish => {
+                    match fs::remove_file(&path) {
+                        Ok(()) => {
+                            // Success: 204 No Content
+                            let mut hdrs: Vec<(&str, String)> = Vec::new();
+                            if want_close {
+                                hdrs.push(("Connection", "close".into()));
+                            }
+                            crate::net::reactor::response::enqueue_response(
+                                conn,
+                                "204 No Content",
+                                &hdrs,
+                                &[],
+                            );
+                            if want_close {
+                                conn.want_close = true;
+                            }
+                        }
+                        Err(e) => {
+                            // Permission problem → 403, otherwise 500
+                            if e.kind() == ErrorKind::PermissionDenied {
+                                send_err(conn, 403, "Forbidden");
+                            } else {
+                                send_err(conn, 500, "Internal Server Error");
+                            }
+                        }
+                    }
+                }
+                Ok(meta) if meta.is_dir() || dirish => {
+                    // We don’t delete directories in this simple server
+                    send_err(conn, 403, "Forbidden");
+                }
+                Ok(_) => {
+                    // Not a regular file
+                    send_err(conn, 403, "Forbidden");
+                }
+                Err(e) => {
+                    if e.kind() == ErrorKind::NotFound {
+                        send_err(conn, 404, "Not Found");
+                    } else {
+                        send_err(conn, 500, "Internal Server Error");
+                    }
+                }
+            }
+        }
+
         _ => {
             // methods[] already filtered; this is a safety fallback
             let allow = route.methods.join(", ");

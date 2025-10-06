@@ -4,7 +4,7 @@
 
 ## Phase H — HTTP Methods & Semantics
 
-- [ ] **Methods whitelist** per route → `405 Method Not Allowed` + `Allow`
+- [✅] **Methods whitelist** per route → `405 Method Not Allowed` + `Allow`
 - [ ] **DELETE** support (file under route root; 204/200 or 404/403)
 - [ ] **HEAD** sends real `Content-Length` (no body) to mirror GET
 - [ ] **Status correctness** audit (conflicts: CL vs TE → 400, etc.)
