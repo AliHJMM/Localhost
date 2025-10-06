@@ -393,7 +393,11 @@ pub fn load() -> Result<EffectiveConfig> {
         };
 
         let mut listeners_vec = Vec::new();
-        let mut vhosts_map = HashMap::new();
+        let mut vhosts_map: std::collections::HashMap<
+            (String, u16),
+            Vec<crate::config::EffectiveServer>,
+        > = std::collections::HashMap::new();
+
         for p in ports {
             if !listeners_vec
                 .iter()

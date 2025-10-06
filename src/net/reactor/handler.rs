@@ -62,7 +62,7 @@ pub fn handle_request(
     headers: &[(String, String)],
     body: Option<&[u8]>,
 ) {
-    let cfg = crate::config::get();
+    let _cfg = crate::config::get();
     let (lh, lp) = match conn.stream.local_addr() {
         Ok(sa) => (sa.ip().to_string(), sa.port()),
         Err(_) => ("127.0.0.1".to_string(), 0),
@@ -168,25 +168,41 @@ pub fn handle_request(
             }
 
             match fs::metadata(&path) {
-                Ok(meta) if meta.is_file() => match fs::read(&path) {
-                    Ok(mut bytes) => {
-                        let mime = guess_mime(Path::new(&path)).to_string();
-                        if method == "HEAD" {
-                            bytes.clear();
-                        }
-                        let mut hdrs = vec![("Content-Type", mime)];
+                Ok(meta) if meta.is_file() => {
+                    let mime = guess_mime(Path::new(&path)).to_string();
+
+                    if method.eq_ignore_ascii_case("HEAD") {
+                        // Send accurate Content-Length but no body
+                        let mut hdrs = vec![
+                            ("Content-Type", mime),
+                            ("Content-Length", meta.len().to_string()),
+                        ];
                         if want_close {
                             hdrs.push(("Connection", "close".into()));
                         }
-                        crate::net::reactor::response::enqueue_response(
-                            conn, "200 OK", &hdrs, &bytes,
-                        );
+                        crate::net::reactor::response::enqueue_response(conn, "200 OK", &hdrs, &[]);
                         if want_close {
                             conn.want_close = true;
                         }
+                    } else {
+                        // GET (and others that reach here) → include body
+                        match fs::read(&path) {
+                            Ok(bytes) => {
+                                let mut hdrs = vec![("Content-Type", mime)];
+                                if want_close {
+                                    hdrs.push(("Connection", "close".into()));
+                                }
+                                crate::net::reactor::response::enqueue_response(
+                                    conn, "200 OK", &hdrs, &bytes,
+                                );
+                                if want_close {
+                                    conn.want_close = true;
+                                }
+                            }
+                            Err(_) => send_err(conn, 500, "Internal Server Error"),
+                        }
                     }
-                    Err(_) => send_err(conn, 500, "Internal Server Error"),
-                },
+                }
                 Ok(_) => {
                     // it’s a dir but we didn’t handle above → forbid
                     if !used_index {

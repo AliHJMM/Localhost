@@ -5,9 +5,9 @@
 ## Phase H — HTTP Methods & Semantics
 
 - [✅] **Methods whitelist** per route → `405 Method Not Allowed` + `Allow`
-- [ ] **DELETE** support (file under route root; 204/200 or 404/403)
-- [ ] **HEAD** sends real `Content-Length` (no body) to mirror GET
-- [ ] **Status correctness** audit (conflicts: CL vs TE → 400, etc.)
+- [✅] **DELETE** support (file under route root; 204/200 or 404/403)
+- [✅] **HEAD** sends real `Content-Length` (no body) to mirror GET
+- [✅] **Status correctness** audit (conflicts: CL vs TE → 400, etc.)
 
 ---
 
@@ -62,6 +62,12 @@
 - [ ] **Better logging** levels; rotating logs
 - [ ] **Graceful shutdown** (stop accepting; drain conns)
 - [ ] **TLS offload story** (doc only or future work)
+
+## Optional RFC Polish (future improvement)
+
+- [ ] Return 431 Request Header Fields Too Large instead of 400 for header overflow
+- [ ] Support Expect: 100-continue for large uploads
+- [ ] Parse multiple Transfer-Encoding values (e.g., gzip, chunked)
 
 ---
 
