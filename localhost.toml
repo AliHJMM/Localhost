@@ -10,7 +10,7 @@ client_max_body_size = 65536
 path_prefix = "/"
 root = "www"
 index = "index.html"
-methods = ["GET", "HEAD", "POST"]
+methods = ["GET", "HEAD", "POST", "DELETE"]
 dir_listing = false
 
 [[routes]]

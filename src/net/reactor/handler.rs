@@ -4,6 +4,7 @@ use crate::net::conn::Conn;
 use crate::net::reactor::http::{guess_mime, safe_join};
 use crate::net::reactor::response::send_error_with_headers;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 // pick the longest path_prefix that matches target
