@@ -1,6 +1,33 @@
 [server]
 host = "127.0.0.1"
-ports = [8080, 8081]
+ports = [8080, 8081, 8082]
 server_name = "localhost"
 error_pages = "www/errors"
 client_max_body_size = 65536
+
+# Longest prefix match wins
+[[routes]]
+path_prefix = "/"
+root = "www"
+index = "index.html"
+methods = ["GET", "HEAD", "POST"]
+dir_listing = false
+
+[[routes]]
+path_prefix = "/files/"
+root = "www/subdir"
+index = "index.html"
+methods = ["GET", "HEAD"]
+dir_listing = true
+
+# Example redirect
+[[routes]]
+path_prefix = "/old"
+redirect = { to = "/new", code = 301 }
+
+# Example CGI (parsed only for now)
+[[routes]]
+path_prefix = "/cgi/"
+root = "www"
+cgi_ext = "py"
+methods = ["GET", "POST"]

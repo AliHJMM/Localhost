@@ -1,7 +1,6 @@
 #![cfg(unix)]
 
-use crate::net::reactor::constants::{ParseResult, WWW_ROOT};
-use std::fs;
+use crate::net::reactor::constants::ParseResult;
 use std::path::{Path, PathBuf};
 
 pub fn find_headers_end(buf: &[u8]) -> Option<usize> {
@@ -67,14 +66,14 @@ pub fn guess_mime(p: &Path) -> &'static str {
     }
 }
 
-pub fn map_target_to_path(target: &str) -> Option<PathBuf> {
+pub fn safe_join(root: &str, target: &str) -> Option<(PathBuf, bool)> {
     let path_part = target.split('?').next().unwrap_or("/");
     if !path_part.starts_with('/') {
         return None;
     }
-    let rel = &path_part[1..];
 
-    let mut pb = PathBuf::from(WWW_ROOT);
+    let rel = &path_part[1..];
+    let mut pb = PathBuf::from(root);
     for seg in Path::new(rel) {
         let s = seg.to_string_lossy();
         if s == ".." {
@@ -84,14 +83,6 @@ pub fn map_target_to_path(target: &str) -> Option<PathBuf> {
             pb.push(&*s);
         }
     }
-
-    let is_dirish = path_part.ends_with('/') || rel.is_empty();
-    if is_dirish {
-        pb.push("index.html");
-    } else if let Ok(meta) = fs::metadata(&pb) {
-        if meta.is_dir() {
-            pb.push("index.html");
-        }
-    }
-    Some(pb)
+    let dirish = path_part.ends_with('/') || rel.is_empty();
+    Some((pb, dirish))
 }

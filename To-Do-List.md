@@ -56,8 +56,8 @@
 ## Phase G — Configuration File (v1)
 
 - [✅] **Load config** (TOML/YAML or simple INI)
-- [ ] **Servers:** `host`, `ports[]`, `server_name`, `error_pages`, `client_max_body_size`
-- [ ] **Routes:** `path_prefix`, `root`, `index`, `methods[]`, `redirect`, `cgi_ext`, `dir_listing`
+- [✅] **Servers:** `host`, `ports[]`, `server_name`, `error_pages`, `client_max_body_size`
+- [✅] **Routes:** `path_prefix`, `root`, `index`, `methods[]`, `redirect`, `cgi_ext`, `dir_listing`
 - [ ] **Select default server** for a host:port if `server_name` doesn’t match
 
 ---
