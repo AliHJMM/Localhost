@@ -13,7 +13,7 @@
 
 ## Phase I — File Uploads
 
-- [ ] **multipart/form-data** parsing (single file first, then multi)
+- [✅] **multipart/form-data** parsing (single file first, then multi)
 - [ ] **Write to upload dir** under route root
 - [ ] **Enforce `client_max_body_size`** (413) and per-part limits
 - [ ] **Return 201 Created** (simple JSON/HTML response)

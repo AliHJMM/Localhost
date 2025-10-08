@@ -7,53 +7,6 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-// pick the longest path_prefix that matches target
-fn pick_route<'a>(
-    routes: &'a [crate::config::EffectiveRoute],
-    target: &str,
-) -> &'a crate::config::EffectiveRoute {
-    let mut best = &routes[0];
-    let mut best_len = 0usize;
-    for r in routes {
-        if target.starts_with(&r.path_prefix) {
-            let l = r.path_prefix.len();
-            if l > best_len {
-                best = r;
-                best_len = l;
-            }
-        }
-    }
-    best
-}
-
-// simple directory listing
-fn render_dir_listing(dir: &Path, request_path: &str) -> Option<Vec<u8>> {
-    let mut entries = Vec::new();
-    let ok = fs::read_dir(dir).ok()?;
-    for e in ok {
-        if let Ok(ent) = e {
-            if let Some(name) = ent.file_name().to_str() {
-                entries.push(name.to_string());
-            }
-        }
-    }
-    entries.sort();
-    let mut html = String::new();
-    html.push_str("<!doctype html><title>Index of ");
-    html.push_str(request_path);
-    html.push_str("</title><h1>Index of ");
-    html.push_str(request_path);
-    html.push_str("</h1><ul>");
-    if request_path != "/" {
-        html.push_str(r#"<li><a href="../">../</a></li>"#);
-    }
-    for n in entries {
-        html.push_str(&format!(r#"<li><a href="{0}">{0}</a></li>"#, n));
-    }
-    html.push_str("</ul>");
-    Some(html.into_bytes())
-}
-
 pub fn handle_request(
     conn: &mut Conn,
     method: &str,
@@ -73,11 +26,29 @@ pub fn handle_request(
         .map(|(_, v)| v.as_str())
         .unwrap_or("");
 
-    // pick vhost, then a route by longest prefix
     let srv = crate::config::select_server(&lh, lp, req_host);
+
+    // pick the route by longest prefix
+    fn pick_route<'a>(
+        routes: &'a [crate::config::EffectiveRoute],
+        target: &str,
+    ) -> &'a crate::config::EffectiveRoute {
+        let mut best = &routes[0];
+        let mut best_len = 0usize;
+        for r in routes {
+            if target.starts_with(&r.path_prefix) {
+                let l = r.path_prefix.len();
+                if l > best_len {
+                    best = r;
+                    best_len = l;
+                }
+            }
+        }
+        best
+    }
+
     let route = pick_route(&srv.routes, target);
 
-    // client-initiated close?
     let want_close = headers
         .iter()
         .any(|(k, v)| k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close"));
@@ -86,7 +57,6 @@ pub fn handle_request(
         send_error_with_headers(conn, code, reason, want_close, &[]);
     };
 
-    // redirect route
     if let Some(redir) = &route.redirect {
         let mut hdrs = vec![("Location", redir.to.clone())];
         if want_close {
@@ -112,7 +82,6 @@ pub fn handle_request(
         return;
     }
 
-    // methods whitelist
     if !route.methods.iter().any(|m| m.eq_ignore_ascii_case(method)) {
         let allow = route.methods.join(", ");
         send_error_with_headers(conn, 405, "Method Not Allowed", true, &[("Allow", allow)]);
@@ -129,22 +98,21 @@ pub fn handle_request(
                 }
             };
 
-            // if directory-ish: try index, else maybe dir listing
             let meta = fs::metadata(&path);
             let mut used_index = false;
             let mut is_dir = false;
             if let Ok(m) = &meta {
                 is_dir = m.is_dir();
             }
+
             if dirish || is_dir {
                 let mut idx = path.clone();
-                if !is_dir { /* path points to a file-like, but dirish query */ }
                 idx.push(&route.index);
                 if fs::metadata(&idx).map(|m| m.is_file()).unwrap_or(false) {
                     path = idx;
                     used_index = true;
                 } else if route.dir_listing && is_dir {
-                    if let Some(html) = render_dir_listing(&path, target) {
+                    if let Some(html) = super::handler::render_dir_listing(&path, target) {
                         let mut hdrs = vec![("Content-Type", "text/html; charset=utf-8".into())];
                         if want_close {
                             hdrs.push(("Connection", "close".into()));
@@ -161,7 +129,6 @@ pub fn handle_request(
                         return;
                     }
                 } else {
-                    // no index, no listing
                     send_err(conn, 403, "Forbidden");
                     return;
                 }
@@ -170,9 +137,7 @@ pub fn handle_request(
             match fs::metadata(&path) {
                 Ok(meta) if meta.is_file() => {
                     let mime = guess_mime(Path::new(&path)).to_string();
-
                     if method.eq_ignore_ascii_case("HEAD") {
-                        // Send accurate Content-Length but no body
                         let mut hdrs = vec![
                             ("Content-Type", mime),
                             ("Content-Length", meta.len().to_string()),
@@ -185,7 +150,6 @@ pub fn handle_request(
                             conn.want_close = true;
                         }
                     } else {
-                        // GET (and others that reach here) → include body
                         match fs::read(&path) {
                             Ok(bytes) => {
                                 let mut hdrs = vec![("Content-Type", mime)];
@@ -204,7 +168,6 @@ pub fn handle_request(
                     }
                 }
                 Ok(_) => {
-                    // it’s a dir but we didn’t handle above → forbid
                     if !used_index {
                         send_err(conn, 403, "Forbidden");
                     } else {
@@ -216,7 +179,62 @@ pub fn handle_request(
         }
 
         "POST" => {
-            // (unchanged behavior; routes.methods already gates it)
+            // —— NEW: multipart parsing hook (no disk I/O yet) ——
+            let ct = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+
+            if let Some(boundary) = crate::net::reactor::multipart::extract_boundary(ct) {
+                let body = match body {
+                    Some(b) => b,
+                    None => {
+                        send_err(conn, 400, "Bad Request");
+                        return;
+                    }
+                };
+                // use the per-vhost body limit already enforced by read.rs; we just reuse it as a safety
+                let limit = srv.client_max_body_size;
+
+                match crate::net::reactor::multipart::parse_multipart(body, &boundary, limit) {
+                    Ok(parts) => {
+                        // Summarize parsed parts for now (will write files in next step)
+                        let mut html = String::new();
+                        html.push_str("<!doctype html><title>Multipart Parsed</title><h1>Multipart Parsed</h1><ul>");
+                        for (i, p) in parts.iter().enumerate() {
+                            let name = p.name.as_deref().unwrap_or("-");
+                            let filename = p.filename.as_deref().unwrap_or("-");
+                            let ctype = p.content_type.as_deref().unwrap_or("-");
+                            html.push_str(&format!(
+                                "<li>Part {}: name=<b>{}</b>, filename=<b>{}</b>, content-type=<b>{}</b>, size=<b>{} bytes</b></li>",
+                                i+1, name, filename, ctype, p.data.len()
+                            ));
+                        }
+                        html.push_str("</ul>");
+                        let mut hdrs = vec![("Content-Type", "text/html; charset=utf-8".into())];
+                        if want_close {
+                            hdrs.push(("Connection", "close".into()));
+                        }
+                        crate::net::reactor::response::enqueue_response(
+                            conn,
+                            "200 OK",
+                            &hdrs,
+                            html.as_bytes(),
+                        );
+                        if want_close {
+                            conn.want_close = true;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("multipart parse error: {}", e);
+                        send_err(conn, 400, "Bad Request");
+                    }
+                }
+                return;
+            }
+
+            // Fallback: non-multipart POST (existing behavior)
             let received = body.map(|b| b.len()).unwrap_or(0);
             let msg = format!(
                 "<!doctype html><title>POST OK</title>\
@@ -234,7 +252,10 @@ pub fn handle_request(
         }
 
         "DELETE" => {
-            // Resolve the target under the route root
+            // (unchanged)
+            // ...
+            // existing DELETE implementation stays as-is
+            // ...
             let (path, dirish) = match safe_join(&route.root, target) {
                 Some(x) => x,
                 None => {
@@ -242,43 +263,35 @@ pub fn handle_request(
                     return;
                 }
             };
-
-            // Directories are not deletable here
             match fs::metadata(&path) {
-                Ok(meta) if meta.is_file() && !dirish => {
-                    match fs::remove_file(&path) {
-                        Ok(()) => {
-                            // Success: 204 No Content
-                            let mut hdrs: Vec<(&str, String)> = Vec::new();
-                            if want_close {
-                                hdrs.push(("Connection", "close".into()));
-                            }
-                            crate::net::reactor::response::enqueue_response(
-                                conn,
-                                "204 No Content",
-                                &hdrs,
-                                &[],
-                            );
-                            if want_close {
-                                conn.want_close = true;
-                            }
+                Ok(meta) if meta.is_file() && !dirish => match fs::remove_file(&path) {
+                    Ok(()) => {
+                        let mut hdrs: Vec<(&str, String)> = Vec::new();
+                        if want_close {
+                            hdrs.push(("Connection", "close".into()));
                         }
-                        Err(e) => {
-                            // Permission problem → 403, otherwise 500
-                            if e.kind() == ErrorKind::PermissionDenied {
-                                send_err(conn, 403, "Forbidden");
-                            } else {
-                                send_err(conn, 500, "Internal Server Error");
-                            }
+                        crate::net::reactor::response::enqueue_response(
+                            conn,
+                            "204 No Content",
+                            &hdrs,
+                            &[],
+                        );
+                        if want_close {
+                            conn.want_close = true;
                         }
                     }
-                }
+                    Err(e) => {
+                        if e.kind() == ErrorKind::PermissionDenied {
+                            send_err(conn, 403, "Forbidden");
+                        } else {
+                            send_err(conn, 500, "Internal Server Error");
+                        }
+                    }
+                },
                 Ok(meta) if meta.is_dir() || dirish => {
-                    // We don’t delete directories in this simple server
                     send_err(conn, 403, "Forbidden");
                 }
                 Ok(_) => {
-                    // Not a regular file
                     send_err(conn, 403, "Forbidden");
                 }
                 Err(e) => {
@@ -292,9 +305,36 @@ pub fn handle_request(
         }
 
         _ => {
-            // methods[] already filtered; this is a safety fallback
             let allow = route.methods.join(", ");
             send_error_with_headers(conn, 405, "Method Not Allowed", true, &[("Allow", allow)]);
         }
     }
+}
+
+// kept private above; expose it here for GET dir listing reuse
+pub(crate) fn render_dir_listing(dir: &Path, request_path: &str) -> Option<Vec<u8>> {
+    let mut entries = Vec::new();
+    let ok = fs::read_dir(dir).ok()?;
+    for e in ok {
+        if let Ok(ent) = e {
+            if let Some(name) = ent.file_name().to_str() {
+                entries.push(name.to_string());
+            }
+        }
+    }
+    entries.sort();
+    let mut html = String::new();
+    html.push_str("<!doctype html><title>Index of ");
+    html.push_str(request_path);
+    html.push_str("</title><h1>Index of ");
+    html.push_str(request_path);
+    html.push_str("</h1><ul>");
+    if request_path != "/" {
+        html.push_str(r#"<li><a href="../">../</a></li>"#);
+    }
+    for n in entries {
+        html.push_str(&format!(r#"<li><a href="{0}">{0}</a></li>"#, n));
+    }
+    html.push_str("</ul>");
+    Some(html.into_bytes())
 }
