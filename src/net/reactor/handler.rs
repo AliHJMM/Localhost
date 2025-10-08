@@ -179,7 +179,7 @@ pub fn handle_request(
         }
 
         "POST" => {
-            // —— NEW: multipart parsing hook (no disk I/O yet) ——
+            // —— multipart parsing + save to disk ——
             let ct = headers
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
@@ -194,33 +194,135 @@ pub fn handle_request(
                         return;
                     }
                 };
-                // use the per-vhost body limit already enforced by read.rs; we just reuse it as a safety
-                let limit = srv.client_max_body_size;
 
-                match crate::net::reactor::multipart::parse_multipart(body, &boundary, limit) {
+                let limit_total = srv.client_max_body_size;
+                match crate::net::reactor::multipart::parse_multipart(body, &boundary, limit_total)
+                {
                     Ok(parts) => {
-                        // Summarize parsed parts for now (will write files in next step)
-                        let mut html = String::new();
-                        html.push_str("<!doctype html><title>Multipart Parsed</title><h1>Multipart Parsed</h1><ul>");
-                        for (i, p) in parts.iter().enumerate() {
-                            let name = p.name.as_deref().unwrap_or("-");
-                            let filename = p.filename.as_deref().unwrap_or("-");
-                            let ctype = p.content_type.as_deref().unwrap_or("-");
-                            html.push_str(&format!(
-                                "<li>Part {}: name=<b>{}</b>, filename=<b>{}</b>, content-type=<b>{}</b>, size=<b>{} bytes</b></li>",
-                                i+1, name, filename, ctype, p.data.len()
-                            ));
+                        use crate::net::reactor::constants::MAX_UPLOAD_PART_BYTES;
+                        use std::fs;
+                        use std::path::PathBuf;
+
+                        // upload dir = <route.root>/uploads
+                        let mut upload_dir = PathBuf::from(&route.root);
+                        upload_dir.push("uploads");
+                        if let Err(e) = fs::create_dir_all(&upload_dir) {
+                            eprintln!("create_dir_all {:?}: {}", upload_dir, e);
+                            send_err(conn, 500, "Internal Server Error");
+                            return;
                         }
-                        html.push_str("</ul>");
-                        let mut hdrs = vec![("Content-Type", "text/html; charset=utf-8".into())];
+
+                        // helper: sanitize file names (prevent traversal; keep readable names)
+                        fn sanitize_filename(raw: &str) -> String {
+                            let base = raw.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(raw);
+                            let mut out = String::with_capacity(base.len());
+                            for ch in base.chars() {
+                                let ok = ch.is_ascii_alphanumeric()
+                                    || ch == '.'
+                                    || ch == '-'
+                                    || ch == '_';
+                                out.push(if ok { ch } else { '_' });
+                            }
+                            if out.is_empty() {
+                                "_upload".to_string()
+                            } else {
+                                out
+                            }
+                        }
+
+                        // helper: avoid overwrite by adding -N suffix if needed
+                        fn uniquify(mut p: PathBuf) -> PathBuf {
+                            if !p.exists() {
+                                return p;
+                            }
+                            let (stem, ext) = {
+                                let file =
+                                    p.file_name().and_then(|s| s.to_str()).unwrap_or("_upload");
+                                match file.rsplit_once('.') {
+                                    Some((s, e)) => (s.to_string(), Some(e.to_string())),
+                                    None => (file.to_string(), None),
+                                }
+                            };
+                            for i in 1..=9999 {
+                                let mut cand = p.clone();
+                                let name = if let Some(ext) = &ext {
+                                    format!("{}-{}.{}", stem, i, ext)
+                                } else {
+                                    format!("{}-{}", stem, i)
+                                };
+                                cand.set_file_name(name);
+                                if !cand.exists() {
+                                    return cand;
+                                }
+                            }
+                            p
+                        }
+
+                        // iterate parts, save only file parts (those which have filename)
+                        let mut saved: Vec<(String, usize)> = Vec::new();
+                        for part in parts {
+                            if let Some(fname) = &part.filename {
+                                if part.data.len() > MAX_UPLOAD_PART_BYTES {
+                                    eprintln!(
+                                        "per-part limit exceeded: {} > {}",
+                                        part.data.len(),
+                                        MAX_UPLOAD_PART_BYTES
+                                    );
+                                    send_err(conn, 413, "Payload Too Large");
+                                    return;
+                                }
+
+                                // choose final path
+                                let clean = sanitize_filename(fname);
+                                let mut path = upload_dir.clone();
+                                path.push(&clean);
+                                path = uniquify(path);
+
+                                if let Err(e) = fs::write(&path, &part.data) {
+                                    eprintln!("write {:?} failed: {}", path, e);
+                                    send_err(conn, 500, "Internal Server Error");
+                                    return;
+                                }
+
+                                // record a relative path for response (under route root)
+                                let rel = path
+                                    .strip_prefix(&route.root)
+                                    .ok()
+                                    .and_then(|p| p.to_str().map(|s| s.replace('\\', "/")))
+                                    .unwrap_or_else(|| path.to_string_lossy().to_string());
+                                saved.push((rel, part.data.len()));
+                            } else {
+                                // regular form field; ignore for now (could parse later)
+                            }
+                        }
+
+                        // Build 201 JSON (simple)
+                        let mut json = String::from("{\"created\":[");
+                        for (i, (p, n)) in saved.iter().enumerate() {
+                            if i > 0 {
+                                json.push(',');
+                            }
+                            json.push_str(&format!("{{\"path\":\"{}\",\"bytes\":{}}}", p, n));
+                        }
+                        json.push_str("]}");
+
+                        let mut hdrs =
+                            vec![("Content-Type", "application/json; charset=utf-8".into())];
+
+                        // Add Location header pointing to first uploaded file (if any)
+                        if let Some((first_path, _)) = saved.get(0) {
+                            let loc = format!("/{}", first_path.trim_start_matches('/'));
+                            hdrs.push(("Location", loc));
+                        }
+
                         if want_close {
                             hdrs.push(("Connection", "close".into()));
                         }
                         crate::net::reactor::response::enqueue_response(
                             conn,
-                            "200 OK",
+                            "201 Created",
                             &hdrs,
-                            html.as_bytes(),
+                            json.as_bytes(),
                         );
                         if want_close {
                             conn.want_close = true;
@@ -234,7 +336,7 @@ pub fn handle_request(
                 return;
             }
 
-            // Fallback: non-multipart POST (existing behavior)
+            // —— Fallback: non-multipart POST (existing) ——
             let received = body.map(|b| b.len()).unwrap_or(0);
             let msg = format!(
                 "<!doctype html><title>POST OK</title>\

@@ -10,4 +10,6 @@ pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_OUTBUF: usize = 256 * 1024;
 pub const OUTBUF_RESUME: usize = 128 * 1024;
 
+pub const MAX_UPLOAD_PART_BYTES: usize = 8 * 1024 * 1024;
+
 pub type ParseResult<T> = StdResult<T, &'static str>;
