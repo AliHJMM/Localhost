@@ -22,9 +22,9 @@
 
 ## Phase J — Cookies & Sessions
 
-- [ ] **Set-Cookie `sid=<uuid>`** (HttpOnly, Path=/)
-- [ ] **In-memory session store** (HashMap: sid → data/last_seen)
-- [ ] **Parse `Cookie:`** to restore session; basic demo endpoint
+- [✅] **Set-Cookie `sid=<uuid>`** (HttpOnly, Path=/)
+- [✅] **In-memory session store** (HashMap: sid → data/last_seen)
+- [✅] **Parse `Cookie:`** to restore session; basic demo endpoint
 
 ---
 

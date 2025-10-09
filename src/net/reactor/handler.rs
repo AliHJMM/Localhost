@@ -1,9 +1,12 @@
 #![cfg(unix)]
 
 use crate::net::conn::Conn;
+use crate::net::reactor::cookies::{parse_cookie, set_cookie_sid};
 use crate::net::reactor::http::{guess_mime, safe_join};
 use crate::net::reactor::response::send_error_with_headers;
+use crate::net::reactor::session;
 use std::fs;
+
 use std::io::ErrorKind;
 use std::path::Path;
 
@@ -25,6 +28,33 @@ pub fn handle_request(
         .find(|(k, _)| k.eq_ignore_ascii_case("host"))
         .map(|(_, v)| v.as_str())
         .unwrap_or("");
+
+    // ---- Session bootstrap: read Cookie:sid, else create & issue Set-Cookie ----
+    let cookie_hdr = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+
+    let sid_from_cookie = if !cookie_hdr.is_empty() {
+        parse_cookie(cookie_hdr)
+            .into_iter()
+            .find(|(k, _)| k == "sid")
+            .map(|(_, v)| v)
+    } else {
+        None
+    };
+
+    let (sid, is_new_sid) = session::touch_or_create(sid_from_cookie.as_deref());
+    let set_cookie_header: Option<String> = if is_new_sid {
+        Some(set_cookie_sid(&sid))
+    } else {
+        None
+    };
+
+    let want_close = headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close"));
 
     let srv = crate::config::select_server(&lh, lp, req_host);
 
@@ -49,19 +79,66 @@ pub fn handle_request(
 
     let route = pick_route(&srv.routes, target);
 
-    let want_close = headers
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close"));
+    // ---- Demo endpoint: /session ----
+    // GET /session -> increments "visits" counter and shows session info
+    if method.eq_ignore_ascii_case("GET") && target == "/session" {
+        let guard = session::get_session_mut(&sid).expect("session exists");
+        let visits = guard.incr("visits");
+
+        let (data, last_seen) = guard.read().unwrap();
+        let since_ms = last_seen.elapsed().as_millis();
+
+        let body = format!(
+            "<!doctype html><title>Session</title>\
+         <h1>Session</h1>\
+         <p><b>sid:</b> {}</p>\
+         <p><b>visits:</b> {}</p>\
+         <p><b>last_seen:</b> {:?} ago ({} ms)</p>\
+         <pre>{:#?}</pre>",
+            sid,
+            visits,
+            last_seen.elapsed(),
+            since_ms,
+            data
+        );
+
+        let mut hdrs = vec![("Content-Type", "text/html; charset=utf-8".into())];
+        if let Some(sc) = &set_cookie_header {
+            hdrs.push(("Set-Cookie", sc.clone()));
+        }
+        if want_close {
+            hdrs.push(("Connection", "close".into()));
+        }
+        crate::net::reactor::response::enqueue_response(conn, "200 OK", &hdrs, body.as_bytes());
+        if want_close {
+            conn.want_close = true;
+        }
+        return;
+    }
 
     let send_err = |conn: &mut Conn, code: u16, reason: &str| {
-        send_error_with_headers(conn, code, reason, want_close, &[]);
+        if let Some(sc) = &set_cookie_header {
+            send_error_with_headers(
+                conn,
+                code,
+                reason,
+                want_close,
+                &[("Set-Cookie", sc.clone())],
+            );
+        } else {
+            send_error_with_headers(conn, code, reason, want_close, &[]);
+        }
     };
 
     if let Some(redir) = &route.redirect {
         let mut hdrs = vec![("Location", redir.to.clone())];
+        if let Some(sc) = &set_cookie_header {
+            hdrs.push(("Set-Cookie", sc.clone()));
+        }
         if want_close {
             hdrs.push(("Connection", "close".into()));
         }
+
         crate::net::reactor::response::enqueue_response(
             conn,
             &format!(
@@ -84,7 +161,11 @@ pub fn handle_request(
 
     if !route.methods.iter().any(|m| m.eq_ignore_ascii_case(method)) {
         let allow = route.methods.join(", ");
-        send_error_with_headers(conn, 405, "Method Not Allowed", true, &[("Allow", allow)]);
+        let mut extra = vec![("Allow", allow)];
+        if let Some(sc) = &set_cookie_header {
+            extra.push(("Set-Cookie", sc.clone()));
+        }
+        send_error_with_headers(conn, 405, "Method Not Allowed", true, &extra);
         return;
     }
 
@@ -114,9 +195,13 @@ pub fn handle_request(
                 } else if route.dir_listing && is_dir {
                     if let Some(html) = super::handler::render_dir_listing(&path, target) {
                         let mut hdrs = vec![("Content-Type", "text/html; charset=utf-8".into())];
+                        if let Some(sc) = &set_cookie_header {
+                            hdrs.push(("Set-Cookie", sc.clone()));
+                        }
                         if want_close {
                             hdrs.push(("Connection", "close".into()));
                         }
+
                         crate::net::reactor::response::enqueue_response(
                             conn, "200 OK", &hdrs, &html,
                         );
@@ -142,9 +227,13 @@ pub fn handle_request(
                             ("Content-Type", mime),
                             ("Content-Length", meta.len().to_string()),
                         ];
+                        if let Some(sc) = &set_cookie_header {
+                            hdrs.push(("Set-Cookie", sc.clone()));
+                        }
                         if want_close {
                             hdrs.push(("Connection", "close".into()));
                         }
+
                         crate::net::reactor::response::enqueue_response(conn, "200 OK", &hdrs, &[]);
                         if want_close {
                             conn.want_close = true;
@@ -153,9 +242,13 @@ pub fn handle_request(
                         match fs::read(&path) {
                             Ok(bytes) => {
                                 let mut hdrs = vec![("Content-Type", mime)];
+                                if let Some(sc) = &set_cookie_header {
+                                    hdrs.push(("Set-Cookie", sc.clone()));
+                                }
                                 if want_close {
                                     hdrs.push(("Connection", "close".into()));
                                 }
+
                                 crate::net::reactor::response::enqueue_response(
                                     conn, "200 OK", &hdrs, &bytes,
                                 );
@@ -309,15 +402,17 @@ pub fn handle_request(
                         let mut hdrs =
                             vec![("Content-Type", "application/json; charset=utf-8".into())];
 
-                        // Add Location header pointing to first uploaded file (if any)
                         if let Some((first_path, _)) = saved.get(0) {
                             let loc = format!("/{}", first_path.trim_start_matches('/'));
                             hdrs.push(("Location", loc));
                         }
-
+                        if let Some(sc) = &set_cookie_header {
+                            hdrs.push(("Set-Cookie", sc.clone()));
+                        }
                         if want_close {
                             hdrs.push(("Connection", "close".into()));
                         }
+
                         crate::net::reactor::response::enqueue_response(
                             conn,
                             "201 Created",
@@ -344,9 +439,13 @@ pub fn handle_request(
                 received
             );
             let mut hdrs = vec![("Content-Type", "text/html; charset=utf-8".into())];
+            if let Some(sc) = &set_cookie_header {
+                hdrs.push(("Set-Cookie", sc.clone()));
+            }
             if want_close {
                 hdrs.push(("Connection", "close".into()));
             }
+
             crate::net::reactor::response::enqueue_response(conn, "200 OK", &hdrs, msg.as_bytes());
             if want_close {
                 conn.want_close = true;
@@ -369,9 +468,13 @@ pub fn handle_request(
                 Ok(meta) if meta.is_file() && !dirish => match fs::remove_file(&path) {
                     Ok(()) => {
                         let mut hdrs: Vec<(&str, String)> = Vec::new();
+                        if let Some(sc) = &set_cookie_header {
+                            hdrs.push(("Set-Cookie", sc.clone()));
+                        }
                         if want_close {
                             hdrs.push(("Connection", "close".into()));
                         }
+
                         crate::net::reactor::response::enqueue_response(
                             conn,
                             "204 No Content",
@@ -408,7 +511,11 @@ pub fn handle_request(
 
         _ => {
             let allow = route.methods.join(", ");
-            send_error_with_headers(conn, 405, "Method Not Allowed", true, &[("Allow", allow)]);
+            let mut extra = vec![("Allow", allow)];
+            if let Some(sc) = &set_cookie_header {
+                extra.push(("Set-Cookie", sc.clone()));
+            }
+            send_error_with_headers(conn, 405, "Method Not Allowed", true, &extra);
         }
     }
 }
