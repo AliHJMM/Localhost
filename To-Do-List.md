@@ -39,11 +39,11 @@
 
 ## Phase L — CGI (at least one)
 
-- [ ] **Choose one** (e.g., `.py` via `python3`)
-- [ ] **Fork/exec** child only for CGI routes
-- [ ] **Env vars:** `REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_LENGTH`, `CONTENT_TYPE`, `PATH_INFO`
-- [ ] **Stream body to stdin**, read stdout → emit headers/body
-- [ ] **Timeouts & size caps** on CGI execution
+- [✅] **Choose one** (e.g., `.py` via `python3`)
+- [✅] **Fork/exec** child only for CGI routes
+- [✅] **Env vars:** `REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_LENGTH`, `CONTENT_TYPE`, `PATH_INFO`
+- [✅] **Stream body to stdin**, read stdout → emit headers/body
+- [✅] **Timeouts & size caps** on CGI execution
 
 ---
 

@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use crate::net::conn::Conn;
+use crate::net::reactor::cgi::{run_python_cgi, CgiError};
 use crate::net::reactor::cookies::{parse_cookie, set_cookie_sid};
 use crate::net::reactor::http::{guess_mime, safe_join};
 use crate::net::reactor::response::send_error_with_headers;
@@ -9,6 +10,14 @@ use std::fs;
 
 use std::io::ErrorKind;
 use std::path::Path;
+
+fn split_target_path_query(target: &str) -> (&str, &str) {
+    if let Some(i) = target.find('?') {
+        (&target[..i], &target[i + 1..])
+    } else {
+        (target, "")
+    }
+}
 
 pub fn handle_request(
     conn: &mut Conn,
@@ -188,6 +197,105 @@ pub fn handle_request(
         }
         send_error_with_headers(conn, 405, "Method Not Allowed", true, &extra);
         return;
+    }
+
+    // --- CGI handling (only for routes with cgi_ext) ---
+    if let Some(ext) = &route.cgi_ext {
+        let (path_only, query) = split_target_path_query(target);
+
+        // Derive the script path relative to the route root
+        let pi = path_only
+            .strip_prefix(&route.path_prefix)
+            .unwrap_or(path_only);
+        let pi_rel = pi.trim_start_matches('/');
+
+        let mut script_path = std::path::PathBuf::from(&route.root);
+        if !pi_rel.is_empty() {
+            script_path.push(pi_rel);
+        }
+
+        let is_cgi = script_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case(ext))
+            .unwrap_or(false);
+
+        if is_cgi && script_path.is_file() {
+            // Build CGI env
+            let mut env = std::collections::HashMap::<String, String>::new();
+            env.insert("REQUEST_METHOD".into(), method.to_string());
+            env.insert("QUERY_STRING".into(), query.to_string());
+
+            if let Some((_, v)) = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            {
+                env.insert("CONTENT_LENGTH".into(), v.clone());
+            }
+            if let Some((_, v)) = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            {
+                env.insert("CONTENT_TYPE".into(), v.clone());
+            }
+
+            // Full, normalized path to script
+            let full = script_path.canonicalize().unwrap_or(script_path.clone());
+            env.insert("PATH_INFO".into(), full.to_string_lossy().to_string());
+
+            // Get content type from headers
+            let content_type = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| v.as_str());
+
+            // Run the CGI (python3 for .py)
+            match run_python_cgi(
+                script_path.to_str().unwrap_or(""),
+                method,
+                query,
+                body,
+                content_type,
+            ) {
+                Ok((status, cgi_ct, mut b)) => {
+                    // For HEAD, suppress body
+                    if method.eq_ignore_ascii_case("HEAD") {
+                        b.clear();
+                    }
+
+                    let mut hdrs: Vec<(&str, String)> = Vec::new();
+
+                    if let Some(sc) = &set_cookie_header {
+                        hdrs.push(("Set-Cookie", sc.clone()));
+                    }
+                    if let Some(ct) = cgi_ct {
+                        hdrs.push(("Content-Type", ct));
+                    } else {
+                        hdrs.push(("Content-Type", "text/plain; charset=utf-8".into()));
+                    }
+                    if want_close {
+                        hdrs.push(("Connection", "close".into()));
+                    }
+
+                    crate::net::reactor::response::enqueue_response(conn, &status, &hdrs, &b);
+                    if want_close {
+                        conn.want_close = true;
+                    }
+                }
+                Err(CgiError::Timeout) => {
+                    send_err(conn, 504, "Gateway Timeout");
+                }
+                Err(CgiError::OutputTooLarge) => {
+                    send_err(conn, 502, "Bad Gateway");
+                }
+                Err(CgiError::ExecutionFailed(_e)) => {
+                    // eprintln!("CGI failed: {_e}");
+                    send_err(conn, 502, "Bad Gateway");
+                }
+            }
+            // IMPORTANT: do not fall through to static handling
+            return;
+        }
     }
 
     match method {

@@ -25,9 +25,11 @@ dir_listing = true
 path_prefix = "/old"
 redirect = { to = "/new", code = 301 }
 
-# Example CGI (parsed only for now)
+# CGI: .py via python3 under www/cgi
 [[routes]]
 path_prefix = "/cgi/"
-root = "www"
+root = "www/cgi"
 cgi_ext = "py"
-methods = ["GET", "POST"]
+methods = ["GET", "HEAD", "POST"]
+dir_listing = false
+index = "index.html"
