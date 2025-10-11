@@ -47,30 +47,6 @@
 
 ---
 
-## Phase M — Testing & Performance
-
-- [ ] **Integration tests** (reqwest): 200/404/405/413/HEAD/DELETE/upload/chunked
-- [ ] **siege -b** stress; record availability (≥ 99.5%)
-- [ ] **Memory leak checks** / valgrind-like passes (as applicable)
-- [ ] **Fuzz header parser** (optional but nice)
-
----
-
-## Phase N — Security & Hardening (nice-to-have)
-
-- [ ] **Input validation** (header limits, line length caps)
-- [ ] **Better logging** levels; rotating logs
-- [ ] **Graceful shutdown** (stop accepting; drain conns)
-- [ ] **TLS offload story** (doc only or future work)
-
-## Optional RFC Polish (future improvement)
-
-- [ ] Return 431 Request Header Fields Too Large instead of 400 for header overflow
-- [ ] Support Expect: 100-continue for large uploads
-- [ ] Parse multiple Transfer-Encoding values (e.g., gzip, chunked)
-
----
-
 ## Notes / Commands
 
 - Default run: `cargo run`
