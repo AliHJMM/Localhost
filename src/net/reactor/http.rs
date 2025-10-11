@@ -67,31 +67,27 @@ pub fn guess_mime(p: &Path) -> &'static str {
 }
 
 pub fn safe_join(root: &str, target: &str) -> Option<(PathBuf, bool)> {
-    // Split off query string; URLs must start with '/'
     let path_part = target.split('?').next().unwrap_or("/");
     if !path_part.starts_with('/') {
         return None;
     }
 
-    // Normalize: collapse multiple '/', skip '.', forbid '..' and NUL
     let mut pb = PathBuf::from(root);
     let mut saw_any = false;
     for seg in path_part.split('/') {
         if seg.is_empty() || seg == "." {
-            // collapse '//' and ignore '.'
             continue;
         }
         if seg == ".." {
-            return None; // reject traversal
+            return None;
         }
         if seg.chars().any(|c| c == '\0') {
-            return None; // reject NUL
+            return None;
         }
         pb.push(seg);
         saw_any = true;
     }
 
-    // dirish = path ends with '/' or is just '/'
     let dirish = path_part.ends_with('/') || !saw_any;
     Some((pb, dirish))
 }

@@ -6,8 +6,6 @@ use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Result};
 use std::{env, fs};
 
-// ===================== Public Effective Config =====================
-
 #[derive(Debug, Clone)]
 pub struct Listener {
     pub host: String,
@@ -22,11 +20,9 @@ pub struct EffectiveServer {
     pub routes: Vec<EffectiveRoute>,
 }
 
-// Replaces the old single-server EffectiveConfig
 #[derive(Debug, Clone)]
 pub struct EffectiveConfig {
     pub listeners: Vec<Listener>,
-    // key = (host, port) → Vec<EffectiveServer> (order matters; first is default)
     pub vhosts: HashMap<(String, u16), Vec<EffectiveServer>>,
 }
 
@@ -46,19 +42,15 @@ pub struct Redirect {
     pub to: String,
     pub code: u16,
 }
-
-// ===================== TOML Models =====================
-
 #[derive(Debug, Deserialize)]
 struct FileConfig {
     #[serde(default)]
-    server: Option<Server>, // single-server shorthand
+    server: Option<Server>,
     #[serde(default)]
-    servers: Vec<Server>, // multi-server vhosts (new)
+    servers: Vec<Server>,
     #[serde(default)]
-    routes: Vec<FileRoute>, // legacy top-level routes (for single-server)
+    routes: Vec<FileRoute>,
 }
-
 #[derive(Debug, Deserialize)]
 struct Server {
     #[serde(default = "default_host")]
@@ -72,7 +64,6 @@ struct Server {
     #[serde(default = "default_client_max_body_size")]
     client_max_body_size: usize,
 }
-
 #[derive(Debug, Deserialize)]
 struct FileRoute {
     pub path_prefix: String,
@@ -89,15 +80,12 @@ struct FileRoute {
     #[serde(default)]
     pub dir_listing: bool,
 }
-
 #[derive(Debug, Deserialize)]
 struct FileRedirect {
     pub to: String,
     #[serde(default = "default_redirect_code")]
     pub code: u16,
 }
-
-// ===================== Defaults =====================
 
 fn default_host() -> String {
     "127.0.0.1".into()
@@ -124,8 +112,6 @@ fn default_redirect_code() -> u16 {
     302
 }
 
-// ===================== Global store =====================
-
 static CFG: OnceCell<EffectiveConfig> = OnceCell::new();
 
 pub fn set_global(c: EffectiveConfig) {
@@ -135,14 +121,10 @@ pub fn get() -> &'static EffectiveConfig {
     CFG.get().expect("config not set")
 }
 
-// ===================== IO helpers =====================
-
 pub fn listeners() -> &'static [Listener] {
     &get().listeners
 }
 
-/// Pick a server for the socket's (local_host, local_port) using the Host header.
-/// If `server_name` doesn’t match, return the **first** server (default) for that listener.
 pub fn select_server(
     local_host: &str,
     local_port: u16,
@@ -169,17 +151,14 @@ pub fn select_server(
         return list.first().expect("server list not empty");
     }
 
-    // If host key misses (e.g. bound on 0.0.0.0), try any with same port
     if let Some((_, list)) = cfg.vhosts.iter().find(|((_, p), _)| *p == local_port) {
         return list.first().unwrap();
     }
 
-    // ultimate fallback
     let (_, list) = cfg.vhosts.iter().next().expect("no servers configured");
     list.first().unwrap()
 }
 
-/// Error pages path of the **default** server for the listener
 pub fn error_pages_for(local_host: &str, local_port: u16) -> &'static str {
     let cfg = get();
     let key = (local_host.to_string(), local_port);
@@ -215,14 +194,7 @@ fn read_toml_bytes() -> Option<Vec<u8>> {
     None
 }
 
-// ===================== Loader =====================
-
-/// Precedence:
-/// 1) ENV `PORTS`
-/// 2) TOML file
-/// 3) Defaults
 pub fn load() -> Result<EffectiveConfig> {
-    // 1) ENV PORTS → single listener, single default server
     if let Some(ports) = parse_ports_from_env() {
         let listeners: Vec<Listener> = ports
             .iter()
@@ -258,7 +230,6 @@ pub fn load() -> Result<EffectiveConfig> {
         return Ok(EffectiveConfig { listeners, vhosts });
     }
 
-    // 2) Try TOML
     if let Some(bytes) = read_toml_bytes() {
         let text = String::from_utf8(bytes)
             .map_err(|_| Error::new(ErrorKind::InvalidData, "config file not valid UTF-8"))?;
@@ -272,7 +243,6 @@ pub fn load() -> Result<EffectiveConfig> {
         let mut listeners: Vec<Listener> = Vec::new();
         let mut vhosts: HashMap<(String, u16), Vec<EffectiveServer>> = HashMap::new();
 
-        // A) multi-vhost form: [[servers]]
         if !fc.servers.is_empty() {
             for srv in fc.servers {
                 let host = if srv.host.trim().is_empty() {
@@ -282,7 +252,6 @@ pub fn load() -> Result<EffectiveConfig> {
                 };
                 let ports = srv.ports.unwrap_or_else(|| vec![8080]);
 
-                // Per-server routes: for now reuse top-level [[routes]] (your spec doesn’t require per-server routes yet)
                 let routes: Vec<EffectiveRoute> = if fc.routes.is_empty() {
                     vec![EffectiveRoute {
                         path_prefix: "/".into(),
@@ -332,13 +301,12 @@ pub fn load() -> Result<EffectiveConfig> {
                     vhosts
                         .entry((host.clone(), p))
                         .or_default()
-                        .push(es.clone()); // order preserves default
+                        .push(es.clone());
                 }
             }
             return Ok(EffectiveConfig { listeners, vhosts });
         }
 
-        // B) single-server shorthand: [server] + top-level [[routes]]
         let srv = fc.server.unwrap_or(Server {
             host: default_host(),
             ports: Some(vec![8080]),
@@ -419,7 +387,6 @@ pub fn load() -> Result<EffectiveConfig> {
         });
     }
 
-    // 3) Defaults
     let listeners = vec![Listener {
         host: default_host(),
         port: 8080,

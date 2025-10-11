@@ -13,7 +13,6 @@ pub(crate) fn accept_all(
     conns: &mut HashMap<RawFd, Conn>,
 ) -> Result<()> {
     loop {
-        // Accept incoming connections, set nonblocking, add to epoll, insert to conns
         match listener.accept() {
             Ok((stream, addr)) => {
                 stream.set_nonblocking(true)?;
@@ -22,9 +21,7 @@ pub(crate) fn accept_all(
                 conns.insert(cfd, Conn::new(stream));
                 println!("accepted fd={cfd} from {addr}");
             }
-            //  Nothing to accept
             Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-            // Other errors
             Err(e) => {
                 eprintln!("accept error: {e}");
                 break;

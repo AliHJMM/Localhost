@@ -49,10 +49,8 @@ pub fn enqueue_response(conn: &mut Conn, status: &str, headers: &[(&str, String)
     }
     head.push_str("\r\n");
 
-    // Back-pressure: refuse to enqueue responses that would overflow out_buf
     let projected = conn.out_buf.len() + head.len() + body.len();
     if projected > MAX_OUTBUF {
-        // Replace with a tiny 503 and close
         let tiny = b"<!doctype html><title>503 Service Unavailable</title>\
                  <h1>503 Service Unavailable</h1><p>Server busy.</p>";
         let mut minimal = String::new();

@@ -15,7 +15,6 @@ use std::net::TcpListener;
 use std::os::fd::{AsRawFd, RawFd};
 use std::time::Instant;
 
-// NEW: pull in config
 use crate::config;
 
 fn pause_reads(ep: &Epoll, fd: RawFd) {
@@ -32,11 +31,9 @@ fn resume_reads(ep: &Epoll, fd: RawFd, also_out: bool) {
 }
 
 pub fn run() -> Result<()> {
-    // 0) config (host/ports from env or localhost.toml)
     let cfg = config::load()?;
     crate::config::set_global(cfg);
 
-    // 1) listeners (multi)
     let listeners_cfg = crate::config::listeners().to_vec();
     if listeners_cfg.is_empty() {
         eprintln!("No valid listeners configured.");
@@ -50,7 +47,6 @@ pub fn run() -> Result<()> {
         listeners.push(l);
     }
 
-    // 2) epoll
     let ep = Epoll::new()?;
     let mut listener_fds: HashSet<RawFd> = HashSet::new();
     for l in &listeners {
@@ -59,15 +55,12 @@ pub fn run() -> Result<()> {
         listener_fds.insert(fd);
     }
 
-    // 3) fd -> Conn
     let mut conns: HashMap<RawFd, Conn> = HashMap::new();
 
-    // 4) event buffer
     const MAX_EVENTS: usize = 256;
     let mut events = zeroed_events(MAX_EVENTS);
     let _last_dump = Instant::now();
 
-    // 5) loop
     loop {
         let n = ep.wait(&mut events, 250)?;
         for i in 0..n {

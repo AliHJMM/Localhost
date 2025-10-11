@@ -23,7 +23,6 @@ fn trim_quotes(s: &str) -> String {
 }
 
 fn parse_content_disposition(v: &str) -> (Option<String>, Option<String>) {
-    // example: form-data; name="file"; filename="hello.txt"
     let mut name: Option<String> = None;
     let mut filename: Option<String> = None;
 
@@ -71,8 +70,6 @@ fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     None
 }
 
-/// Parse a multipart/form-data body given a boundary (without the leading `--`).
-/// Returns all parts (order preserved).
 pub fn parse_multipart(
     body: &[u8],
     boundary: &str,
@@ -85,15 +82,13 @@ pub fn parse_multipart(
         return Err("body too large");
     }
 
-    // Delimiters per RFC 2046
     let dashdash = b"--";
     let crlf = b"\r\n";
-    let delim = [dashdash, boundary.as_bytes()].concat(); // --boundary
-    let delim_line = [delim.as_slice(), crlf].concat(); // --boundary\r\n
-    let delim_mid = [crlf, delim.as_slice(), crlf].concat(); // \r\n--boundary\r\n
-    let delim_end = [crlf, delim.as_slice(), dashdash, crlf].concat(); // \r\n--boundary--\r\n
+    let delim = [dashdash, boundary.as_bytes()].concat();
+    let delim_line = [delim.as_slice(), crlf].concat();
+    let delim_mid = [crlf, delim.as_slice(), crlf].concat();
+    let delim_end = [crlf, delim.as_slice(), dashdash, crlf].concat();
 
-    // Body must start with `--boundary\r\n`
     if !body.starts_with(&delim_line) {
         return Err("multipart: missing starting boundary");
     }
@@ -102,13 +97,11 @@ pub fn parse_multipart(
     let mut cursor = delim_line.len();
 
     loop {
-        // Find end of headers (CRLF CRLF) from cursor
         let hdr_end = match find_bytes(body, b"\r\n\r\n", cursor) {
             Some(i) => i,
             None => return Err("multipart: incomplete part headers"),
         };
 
-        // Parse headers
         let headers = parse_headers(&body[cursor..hdr_end])?;
         let mut name: Option<String> = None;
         let mut filename: Option<String> = None;
@@ -124,20 +117,15 @@ pub fn parse_multipart(
             }
         }
 
-        // Move cursor to start of content
         let mut content_start = hdr_end + 4;
 
-        // Next boundary can be either mid or end; search from content_start.
-        // We search for "\r\n--boundary" first; the content is bytes up to that CRLF.
         let next = find_bytes(body, &delim_mid, content_start)
             .or_else(|| find_bytes(body, &delim_end, content_start));
 
         let (content_end, is_final) = if let Some(pos) = next {
-            // content is everything up to pos
             let final_boundary = body[pos..].starts_with(&delim_end);
             (pos, final_boundary)
         } else {
-            // Strict parsing: if not found, body is malformed
             return Err("multipart: closing boundary not found");
         };
 
@@ -154,11 +142,9 @@ pub fn parse_multipart(
             data,
         });
 
-        // Advance cursor past the boundary we found
         if is_final {
-            break; // matched \r\n--boundary--\r\n
+            break;
         } else {
-            // matched \r\n--boundary\r\n ; advance to next part
             cursor = content_end + delim_mid.len();
             if cursor > body.len() {
                 return Err("multipart: cursor overflow");
@@ -169,10 +155,7 @@ pub fn parse_multipart(
     Ok(parts)
 }
 
-/// Extract boundary token from a full Content-Type header value.
-/// e.g. "multipart/form-data; boundary=----WebKitFormBoundaryabc123"
 pub fn extract_boundary(ct: &str) -> Option<String> {
-    // quick check
     if !ct.to_ascii_lowercase().starts_with("multipart/form-data") {
         return None;
     }

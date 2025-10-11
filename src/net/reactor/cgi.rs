@@ -1,4 +1,3 @@
-// src/net/reactor/cgi.rs
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, RecvTimeoutError};
@@ -14,8 +13,6 @@ pub enum CgiError {
     OutputTooLarge,
 }
 
-/// Run a Python CGI script and return:
-/// (HTTP status line, optional Content-Type header value, body bytes).
 pub fn run_python_cgi(
     script_path: &str,
     method: &str,
@@ -41,14 +38,12 @@ pub fn run_python_cgi(
         .spawn()
         .map_err(|e| CgiError::ExecutionFailed(e.to_string()))?;
 
-    // Stream request body to child's stdin (if any)
     if let Some(b) = body {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(b);
         }
     }
 
-    // Concurrently read stdout/stderr with timeout and size cap
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
 
@@ -57,7 +52,6 @@ pub fn run_python_cgi(
         let mut o: Vec<u8> = Vec::new();
         let mut e: Vec<u8> = Vec::new();
 
-        // Bounded read for stdout to enforce MAX_CGI_OUTPUT
         let mut buf = [0u8; 16 * 1024];
         loop {
             match stdout.read(&mut buf) {
@@ -65,7 +59,6 @@ pub fn run_python_cgi(
                 Ok(n) => {
                     o.extend_from_slice(&buf[..n]);
                     if o.len() > MAX_CGI_OUTPUT {
-                        // we stop accumulating; the caller will treat as too-large
                         break;
                     }
                 }
@@ -97,9 +90,7 @@ pub fn run_python_cgi(
         return Err(CgiError::OutputTooLarge);
     }
 
-    // Binary-safe parse: split on CRLFCRLF between headers and body
     let sep = b"\r\n\r\n";
-    // Binary-safe parse: split on CRLFCRLF or (fallback) LFLF
     let (head_bytes, body_bytes) = {
         let crlf = b"\r\n\r\n";
         let lf = b"\n\n";
@@ -114,18 +105,16 @@ pub fn run_python_cgi(
                 stdout_bytes[idx + lf.len()..].to_vec(),
             )
         } else {
-            // No header/body split: treat all as body
             (&[][..], stdout_bytes)
         }
     };
 
-    // Parse minimal headers (Status, Content-Type) from header block
     let mut status = "200 OK".to_string();
     let mut content_type: Option<String> = None;
     for line in head_bytes.split(|&b| b == b'\n') {
         let line = match std::str::from_utf8(line) {
             Ok(s) => s.trim_end_matches('\r').trim(),
-            Err(_) => continue, // ignore invalid utf8 in headers
+            Err(_) => continue,
         };
         if let Some(rest) = line.strip_prefix("Status:") {
             status = rest.trim().to_string();

@@ -21,8 +21,7 @@ fn map() -> &'static Mutex<HashMap<String, Session>> {
 pub fn touch_or_create(sid_opt: Option<&str>) -> (String, bool) {
     let mut m = map().lock().unwrap();
     let now = Instant::now();
-    // Expire very old sessions (lazy GC)
-    let ttl = Duration::from_secs(60 * 60); // 1 hour
+    let ttl = Duration::from_secs(60 * 60);
     m.retain(|_, s| now.saturating_duration_since(s.last_seen) < ttl);
 
     if let Some(sid) = sid_opt {
@@ -32,7 +31,6 @@ pub fn touch_or_create(sid_opt: Option<&str>) -> (String, bool) {
         }
     }
 
-    // create new
     let sid = Uuid::new_v4().to_string();
     m.insert(
         sid.clone(),
@@ -50,7 +48,6 @@ pub fn get_session_mut(sid: &str) -> Option<SessionGuard> {
     if !guard.contains_key(sid) {
         return None;
     }
-    // We can't hold &mut out of a MutexGuard easily; use copy-on-write pattern:
     drop(guard);
     Some(SessionGuard {
         sid: sid.to_string(),

@@ -13,10 +13,6 @@ pub fn parse_cookie(header_val: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Build a Set-Cookie header value for sid
 pub fn set_cookie_sid(sid: &str) -> String {
-    // HttpOnly; Path=/ ; (no Secure because local HTTP)
-    // Minimal sane attributes for demo. You can add SameSite=Lax if you want:
-    // "; SameSite=Lax"
     format!("sid={}; HttpOnly; Path=/; SameSite=Lax", sid)
 }

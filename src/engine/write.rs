@@ -22,7 +22,7 @@ pub(crate) fn write_all(conn: &mut Conn) -> WriteOutcome {
                 conn.out_buf.drain(..nwrote);
                 conn.touch();
                 add_out(nwrote);
-                conn.write_since = Some(Instant::now()); // mark write progress
+                conn.write_since = Some(Instant::now());
                 println!(
                     "fd={} wrote {} bytes (out_remaining {})",
                     conn.stream.as_raw_fd(),

@@ -9,27 +9,24 @@ pub enum ConnState {
 }
 
 pub struct Conn {
-    pub stream: TcpStream,            // OS Socket refering to fd
-    pub in_buf: Vec<u8>,              // Reading Buffer
-    pub out_buf: Vec<u8>,             // Writing Buffer
-    pub state: ConnState,             // Reading or Writing
-    pub last_activity: Instant,       // Last Read or Write
-    pub want_close: bool,             // Flag to close after writing
-    pub headers_end: Option<usize>,   // Position of the end of headers in in_buf
-    pub current_req: Option<Request>, // Parsed HTTP Request
-    pub write_since: Option<Instant>, // When did we start writing
+    pub stream: TcpStream,
+    pub in_buf: Vec<u8>,
+    pub out_buf: Vec<u8>,
+    pub state: ConnState,
+    pub last_activity: Instant,
+    pub want_close: bool,
+    pub headers_end: Option<usize>,
+    pub current_req: Option<Request>,
+    pub write_since: Option<Instant>,
 }
 
-// Parsed HTTP Request
 pub struct Request {
     pub method: String,
     pub target: String,
-    pub version: String, // HTTP/1.1
+    pub version: String,
     pub headers: Vec<(String, String)>,
 }
 
-// Client State Machine that reads incoming data and writes data queued.
-// We Should know when to EPOLLIN or EPOLLOUT.
 impl Conn {
     pub fn new(stream: TcpStream) -> Self {
         Self {

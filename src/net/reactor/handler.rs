@@ -38,7 +38,6 @@ pub fn handle_request(
         .map(|(_, v)| v.as_str())
         .unwrap_or("");
 
-    // ---- Session bootstrap: read Cookie:sid, else create & issue Set-Cookie ----
     let cookie_hdr = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
@@ -67,7 +66,6 @@ pub fn handle_request(
 
     let srv = crate::config::select_server(&lh, lp, req_host);
 
-    // pick the route by longest prefix
     fn pick_route<'a>(
         routes: &'a [crate::config::EffectiveRoute],
         target: &str,
@@ -88,11 +86,8 @@ pub fn handle_request(
 
     let route = pick_route(&srv.routes, target);
 
-    // Map the request target to a path relative to the route root by removing the route's path_prefix.
-    // Always return a leading-slash path like "/foo" or "/" (preserve trailing slash semantics).
     fn target_under_route(target: &str, prefix: &str) -> String {
         if prefix == "/" {
-            // root route: use target as-is
             return target.to_string();
         }
         if let Some(rest) = target.strip_prefix(prefix) {
@@ -104,13 +99,10 @@ pub fn handle_request(
                 format!("/{}", rest)
             }
         } else {
-            // If it doesn't actually start with the prefix (shouldn't happen after routing), treat as "/"
             "/".to_string()
         }
     }
 
-    // ---- Demo endpoint: /session ----
-    // GET /session -> increments "visits" counter and shows session info
     if method.eq_ignore_ascii_case("GET") && target == "/session" {
         let guard = session::get_session_mut(&sid).expect("session exists");
         let visits = guard.incr("visits");
@@ -199,11 +191,9 @@ pub fn handle_request(
         return;
     }
 
-    // --- CGI handling (only for routes with cgi_ext) ---
     if let Some(ext) = &route.cgi_ext {
         let (path_only, query) = split_target_path_query(target);
 
-        // Derive the script path relative to the route root
         let pi = path_only
             .strip_prefix(&route.path_prefix)
             .unwrap_or(path_only);
@@ -221,7 +211,6 @@ pub fn handle_request(
             .unwrap_or(false);
 
         if is_cgi && script_path.is_file() {
-            // Build CGI env
             let mut env = std::collections::HashMap::<String, String>::new();
             env.insert("REQUEST_METHOD".into(), method.to_string());
             env.insert("QUERY_STRING".into(), query.to_string());
@@ -239,17 +228,14 @@ pub fn handle_request(
                 env.insert("CONTENT_TYPE".into(), v.clone());
             }
 
-            // Full, normalized path to script
             let full = script_path.canonicalize().unwrap_or(script_path.clone());
             env.insert("PATH_INFO".into(), full.to_string_lossy().to_string());
 
-            // Get content type from headers
             let content_type = headers
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
                 .map(|(_, v)| v.as_str());
 
-            // Run the CGI (python3 for .py)
             match run_python_cgi(
                 script_path.to_str().unwrap_or(""),
                 method,
@@ -258,7 +244,6 @@ pub fn handle_request(
                 content_type,
             ) {
                 Ok((status, cgi_ct, mut b)) => {
-                    // For HEAD, suppress body
                     if method.eq_ignore_ascii_case("HEAD") {
                         b.clear();
                     }
@@ -289,11 +274,9 @@ pub fn handle_request(
                     send_err(conn, 502, "Bad Gateway");
                 }
                 Err(CgiError::ExecutionFailed(_e)) => {
-                    // eprintln!("CGI failed: {_e}");
                     send_err(conn, 502, "Bad Gateway");
                 }
             }
-            // IMPORTANT: do not fall through to static handling
             return;
         }
     }
@@ -402,7 +385,6 @@ pub fn handle_request(
         }
 
         "POST" => {
-            // —— multipart parsing + save to disk ——
             let ct = headers
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
@@ -426,7 +408,6 @@ pub fn handle_request(
                         use std::fs;
                         use std::path::PathBuf;
 
-                        // upload dir = <route.root>/uploads
                         let mut upload_dir = PathBuf::from(&route.root);
                         upload_dir.push("uploads");
                         if let Err(e) = fs::create_dir_all(&upload_dir) {
@@ -435,7 +416,6 @@ pub fn handle_request(
                             return;
                         }
 
-                        // helper: sanitize file names (prevent traversal; keep readable names)
                         fn sanitize_filename(raw: &str) -> String {
                             let base = raw.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(raw);
                             let mut out = String::with_capacity(base.len());
@@ -453,7 +433,6 @@ pub fn handle_request(
                             }
                         }
 
-                        // helper: avoid overwrite by adding -N suffix if needed
                         fn uniquify(mut p: PathBuf) -> PathBuf {
                             if !p.exists() {
                                 return p;
@@ -481,7 +460,6 @@ pub fn handle_request(
                             p
                         }
 
-                        // iterate parts, save only file parts (those which have filename)
                         let mut saved: Vec<(String, usize)> = Vec::new();
                         for part in parts {
                             if let Some(fname) = &part.filename {
@@ -495,7 +473,6 @@ pub fn handle_request(
                                     return;
                                 }
 
-                                // choose final path
                                 let clean = sanitize_filename(fname);
                                 let mut path = upload_dir.clone();
                                 path.push(&clean);
@@ -507,7 +484,6 @@ pub fn handle_request(
                                     return;
                                 }
 
-                                // record a relative path for response (under route root)
                                 let rel = path
                                     .strip_prefix(&route.root)
                                     .ok()
@@ -515,11 +491,9 @@ pub fn handle_request(
                                     .unwrap_or_else(|| path.to_string_lossy().to_string());
                                 saved.push((rel, part.data.len()));
                             } else {
-                                // regular form field; ignore for now (could parse later)
                             }
                         }
 
-                        // Build 201 JSON (simple)
                         let mut json = String::from("{\"created\":[");
                         for (i, (p, n)) in saved.iter().enumerate() {
                             if i > 0 {
@@ -561,7 +535,6 @@ pub fn handle_request(
                 return;
             }
 
-            // —— Fallback: non-multipart POST (existing) ——
             let received = body.map(|b| b.len()).unwrap_or(0);
             let msg = format!(
                 "<!doctype html><title>POST OK</title>\
@@ -648,7 +621,6 @@ pub fn handle_request(
     }
 }
 
-// kept private above; expose it here for GET dir listing reuse
 pub(crate) fn render_dir_listing(dir: &Path, request_path: &str) -> Option<Vec<u8>> {
     let mut entries = Vec::new();
     let ok = fs::read_dir(dir).ok()?;
