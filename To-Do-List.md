@@ -30,10 +30,10 @@
 
 ## Phase K — Routing Extras
 
-- [ ] **Directory listing** (toggle on route)
-- [ ] **Redirects** (301/302 via route config)
-- [ ] **Default index** per route (already basic; wire to config)
-- [ ] **Path normalization** (reject `..`, collapse `//`, etc.)
+- [✅] **Directory listing** (toggle on route)
+- [✅] **Redirects** (301/302 via route config)
+- [✅] **Default index** per route (already basic; wire to config)
+- [✅] **Path normalization** (reject `..`, collapse `//`, etc.)
 
 ---
 

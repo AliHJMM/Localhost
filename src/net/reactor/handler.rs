@@ -79,6 +79,27 @@ pub fn handle_request(
 
     let route = pick_route(&srv.routes, target);
 
+    // Map the request target to a path relative to the route root by removing the route's path_prefix.
+    // Always return a leading-slash path like "/foo" or "/" (preserve trailing slash semantics).
+    fn target_under_route(target: &str, prefix: &str) -> String {
+        if prefix == "/" {
+            // root route: use target as-is
+            return target.to_string();
+        }
+        if let Some(rest) = target.strip_prefix(prefix) {
+            if rest.is_empty() {
+                "/".to_string()
+            } else if rest.starts_with('/') {
+                rest.to_string()
+            } else {
+                format!("/{}", rest)
+            }
+        } else {
+            // If it doesn't actually start with the prefix (shouldn't happen after routing), treat as "/"
+            "/".to_string()
+        }
+    }
+
     // ---- Demo endpoint: /session ----
     // GET /session -> increments "visits" counter and shows session info
     if method.eq_ignore_ascii_case("GET") && target == "/session" {
@@ -171,7 +192,8 @@ pub fn handle_request(
 
     match method {
         "GET" | "HEAD" => {
-            let (mut path, dirish) = match safe_join(&route.root, target) {
+            let eff_target = target_under_route(target, &route.path_prefix);
+            let (mut path, dirish) = match safe_join(&route.root, &eff_target) {
                 Some(x) => x,
                 None => {
                     send_err(conn, 400, "Bad Request");
@@ -453,17 +475,15 @@ pub fn handle_request(
         }
 
         "DELETE" => {
-            // (unchanged)
-            // ...
-            // existing DELETE implementation stays as-is
-            // ...
-            let (path, dirish) = match safe_join(&route.root, target) {
+            let eff_target = target_under_route(target, &route.path_prefix);
+            let (path, dirish) = match safe_join(&route.root, &eff_target) {
                 Some(x) => x,
                 None => {
                     send_err(conn, 400, "Bad Request");
                     return;
                 }
             };
+
             match fs::metadata(&path) {
                 Ok(meta) if meta.is_file() && !dirish => match fs::remove_file(&path) {
                     Ok(()) => {
