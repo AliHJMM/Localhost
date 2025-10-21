@@ -17,9 +17,9 @@ use std::time::Instant;
 
 use crate::config;
 
-fn pause_reads(ep: &Epoll, fd: RawFd) {
-    let _ = ep.modify(fd, OUT | RDHUP);
-}
+// fn pause_reads(ep: &Epoll, fd: RawFd) {
+//     let _ = ep.modify(fd, OUT | RDHUP);
+// }
 
 fn resume_reads(ep: &Epoll, fd: RawFd, also_out: bool) {
     let mask = if also_out {
