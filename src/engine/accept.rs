@@ -16,17 +16,16 @@ pub(crate) fn accept_all(
         match listener.accept() {
             Ok((stream, addr)) => {
                 stream.set_nonblocking(true)?;
-                let cfd = stream.as_raw_fd();
-                ep.add(cfd, IN | RDHUP)?;
-                conns.insert(cfd, Conn::new(stream));
-                println!("accepted fd={cfd} from {addr}");
+                let fd = stream.as_raw_fd();
+                ep.add(fd, IN | RDHUP)?;
+                conns.insert(fd, Conn::new(stream));
+                println!("Accepted connection from {addr} (fd={fd})");
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
             Err(e) => {
-                eprintln!("accept error: {e}");
-                break;
+                eprintln!("Failed to accept connection: {e}");
+                return Err(e);
             }
         }
     }
-    Ok(())
 }
