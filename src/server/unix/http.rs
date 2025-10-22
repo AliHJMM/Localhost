@@ -1,15 +1,14 @@
 #![cfg(unix)]
 
-use super::Connection::{split_path_head};
+use super::helpers::{split_path_head};
 use super::types::Server;
 use crate::config::routes::{RouteHandler, RoutingTable};
-use crate::handlers::cgi_handler::run_cgi_with_epoll;
+use crate::handlers::cgi::run_cgi_with_epoll;
 use crate::handlers::errors::generate_error_response;
 use crate::handlers::uploads::handle_upload;
 use crate::http::{Request, Response};
 use std::time::Duration;
-use crate::handlers::static_file;
-use crate::server::unix::http::static_file::serve_static_with_options;
+
 pub(super) trait ServerHttpHandler {
     fn decode_request(&mut self, buf: &[u8]) -> Option<Response>;
     fn handle_request(&self, req: &Request) -> Response;
@@ -72,10 +71,10 @@ impl ServerHttpHandler for Server {
         });
 
         if is_chunked {
-            if !super::Connection::chunked_transfer_done(body_bytes) {
+            if !super::helpers::chunked_transfer_done(body_bytes) {
                 return None;
             }
-        } else if let Some(cl) = super::Connection::parse_length_header(head) {
+        } else if let Some(cl) = super::helpers::parse_length_header(head) {
             if body_bytes.len() < cl {
                 return None;
             }
@@ -84,7 +83,7 @@ impl ServerHttpHandler for Server {
         let body_vec = if is_chunked {
             body_bytes.to_vec()
         } else {
-            let cl = super::Connection::parse_length_header(head).unwrap_or(body_bytes.len());
+            let cl = super::helpers::parse_length_header(head).unwrap_or(body_bytes.len());
             body_bytes[..cl].to_vec()
         };
 
@@ -104,10 +103,10 @@ impl ServerHttpHandler for Server {
             }
         }
 
-        let sid = super::Connection::get_session_id(req.get_header_value("Cookie"));
+        let sid = super::helpers::get_session_id(req.get_header_value("Cookie"));
         let mut resp = self.handle_request(&req);
         if sid.is_none() {
-            let create_session_id = super::Connection::create_session_id();
+            let create_session_id = super::helpers::create_session_id();
             self.sessions
                 .insert(create_session_id.clone(), std::time::Instant::now());
             resp.set_header("Set-Cookie", &format!("SID={}; Path=/; HttpOnly", create_session_id));
@@ -175,10 +174,10 @@ impl ServerHttpHandler for Server {
                                 self.max_upload,
                             );
                         } else if req.method.eq_ignore_ascii_case("DELETE") {
-                            return super::Connection::remove_file_under(base, &req.path);
+                            return super::helpers::remove_file_under(base, &req.path);
                         }
                     }
-                    return static_file::serve_static_with_options(
+                    return crate::handlers::static_file::serve_static_with_options(
                         base,
                         &req.path,
                         rt.autoindex,
@@ -212,7 +211,7 @@ impl ServerHttpHandler for Server {
             }
         }
 
-        serve_static_with_options("www", &req.path, false, None)
+        crate::handlers::static_file::serve_static_with_options("www", &req.path, false, None)
     }
 
     fn get_routes_for_host(&self, host_hdr: Option<&str>) -> &RoutingTable {

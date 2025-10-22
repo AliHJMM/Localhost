@@ -114,7 +114,7 @@ fn handle_multipart_upload(
     let delim = [dash, boundary.as_bytes()].concat();
     let end_delim = [dash, boundary.as_bytes(), dash].concat();
 
-    let  pos = match memmem::find(body, &delim) {
+    let pos = match memmem::find(body, &delim) {
         Some(i) => i,
         None => return Response::new(400, "Bad Request", "invalid multipart framing"),
     };
@@ -145,7 +145,8 @@ fn handle_multipart_upload(
         let (mut hdr_start, mut scan) = (cursor, cursor);
         let mut filename: Option<String> = None;
         loop {
-            if starts_with_slice_at(body, scan, crlf) && starts_with_slice_at(body, scan + 2, crlf) {
+            if starts_with_slice_at(body, scan, crlf) && starts_with_slice_at(body, scan + 2, crlf)
+            {
                 scan += 4;
                 break;
             }

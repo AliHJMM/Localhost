@@ -3,6 +3,6 @@
 mod types;
 mod run;
 mod http;
-mod Connection;
+mod helpers;
 
 pub use types::Server;

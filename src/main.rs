@@ -6,7 +6,7 @@ mod server;
 #[cfg(unix)]
 use server::Server;
 
-use config::settings::{parse_from_file};
+use config::loader::{parse_from_file};
 
 
 #[cfg(unix)]

@@ -4,10 +4,6 @@ use mime_guess::from_path;
 use std::fs;
 use std::path::{Component, PathBuf};
 
-
-
-
-
 pub fn serve_static_with_options(
     base_path: &str,
     uri_path: &str,
